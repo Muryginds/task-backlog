@@ -26,6 +26,7 @@ metadata:
 - `python3` ≥ 3.8 и `git`; `gh` — если PR открывает ассистент и проект на GitHub.
 - `skill_dir` — из `skill_view(name='task-backlog')`; `TF` = `python3 <skill_dir>/scripts/taskflow.py` через `terminal`. Корень проекта находится сам (текущий каталог → Git-корень); иной — `--root <путь>`.
 - Настройка проекта: `terminal(command="<TF> init")` — дописывает недостающее в `docs/backlog/`, существующее не трогает. Правила в README и `cards/_TEMPLATE.md` проект переписывает под себя; маркеры `taskflow:board-*`, обязательные ключи и разделы — оставить.
+- Инструкция для владельца (подключение, приёмка, типовые ошибки, пример карточки) — `USAGE.md` в каталоге навыка; показывать её по просьбе «как пользоваться».
 
 ## Procedure
 
@@ -88,6 +89,6 @@ $TF board                      # перезаписать доску; при о�
 
 ## Verification
 
-- `terminal(command="python3 -m unittest discover -s <skill_dir>/scripts -p 'test_*.py'")` → `OK` (30 тестов).
+- `terminal(command="python3 -m unittest discover -s <skill_dir>/scripts -p 'test_*.py'")` → `OK`.
 - В проекте: `validate` → `taskflow: N cards OK`; `next` предлагает только свободные с закрытыми зависимостями; два `board` подряд дают одинаковый файл.
 - Закрытая карточка: все AC/ST/MT `[x]`, у MT — кто и дата, доказательства, `pr`, `closed`.

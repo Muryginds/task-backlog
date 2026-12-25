@@ -12,6 +12,8 @@ git clone https://github.com/Muryginds/task-backlog.git <каталог навы
 
 ## Использование
 
+Подробная инструкция для владельца проекта — подключение, заведение, приёмка, типовые ошибки, пример карточки — в `USAGE.md`. Кратко:
+
 ```bash
 TF="python3 <каталог навыков>/productivity/task-backlog/scripts/taskflow.py"
 cd <проект>
@@ -27,7 +29,7 @@ $TF board                                  # перезаписать доску
 ## Разработка
 
 ```bash
-python3 -m unittest discover -s scripts -p 'test_*.py'    # 30 тестов
+python3 -m unittest discover -s scripts -p 'test_*.py'    # все тесты зелёные
 ```
 
 ## Лицензия
