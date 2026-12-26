@@ -67,7 +67,7 @@ DEFAULTS = dict(status="свободна", type="feature", priority="P2", create
                 mt="- [ ] MT1 — открыть экран → виден результат", evid="—", notes="—")
 CLOSED = dict(status="закрыта", owner="ассистент", branch="feat/x", pr="https://github.com/o/r/pull/1",
               closed="2026-12-25", ac="- [x] AC1 — ок", st="- [x] ST1 — ок",
-              mt="- [x] MT1 — открыть — Димон, 25.12.2026", evid="лог серии: 0 failed")
+              mt="- [x] MT1 — открыть — Оператор, 25.12.2026", evid="лог серии: 0 failed")
 ON_REVIEW = dict(CLOSED, status="на проверке", closed="—", mt="- [ ] MT1 — открыть экран")
 TAKEN = dict(status="в работе", owner="ассистент", branch="feat/x")
 
@@ -265,7 +265,7 @@ class Cards(unittest.TestCase):
         code, out = self.validate()
         self.assertEqual(code, 1)
         self.assertIn("T-01: closed `2999-01-01` из будущего", out)
-        make_closed(self.root, "T-01", created="2026-01-01", closed="2026-01-01")
+        make_closed(self.root, "T-01", created="2026-01-01", mt="- [x] MT1 — экран — QA, 01.01.2026", closed="2026-01-01")
         self.assertEqual(self.validate()[0], 0)
 
     def test_cancelled_requires_reason(self):
@@ -457,9 +457,9 @@ class NextBoard(unittest.TestCase):
         self.assertNotIn("T-02", warn)
         code, out = run(self.root, "board")
         self.assertIn("T-01   feat/T-01-export", out)
-        code, out = run(self.root, "take", "T-01", "--owner", "ассистент", "--branch", "feat/T-01-mine")
-        self.assertEqual(code, 0, out)
-        self.assertIn("⚠ у `T-01` уже была ветка feat/T-01-export", out)
+        self.assertIn("--branch", exit_code(self.root, "take", "T-01", "--branch", "feat/T-01-mine"))
+        git('switch','-q','feat/T-01-export')
+        self.assertEqual(run(self.root,'take','T-01')[0],0)
         code, out = run(self.root, "next")
         self.assertNotIn("У СВОБОДНЫХ КАРТОЧЕК ЕСТЬ ВЕТКИ", out)
 
@@ -490,7 +490,7 @@ class NextBoard(unittest.TestCase):
     def test_board_shows_last_ten_closed(self):
         self.readme()
         for n in range(1, 13):
-            make_closed(self.root, "A-%02d" % n, created="2026-01-01", closed="2026-%02d-01" % n)
+            make_closed(self.root, "A-%02d" % n, created="2026-01-01", mt="- [x] MT1 — экран — QA, 01.01.2026", closed="2026-%02d-01" % n)
         code, out = run(self.root, "board")
         self.assertEqual(code, 0, out)
         text = (self.root / taskflow.README).read_text(encoding="utf-8")
@@ -544,36 +544,21 @@ class Transitions(unittest.TestCase):
         self.assertIn("branch: feat/T-01-y\n", self.text("T-01"))
 
     def test_review_close_reopen_flow(self):
-        make(self.root, "T-01")
-        run(self.root, "take", "T-01", "--owner", "а", "--branch", "feat/x")
-        self.assertIn("ссылка http(s)", exit_code(self.root, "review", "T-01", "--pr", "ftp://x"))
-        code, out = run(self.root, "review", "T-01", "--pr", "https://github.com/o/r/pull/7")
-        self.assertEqual(code, 1)
-        self.assertIn("не все критерии приёмки", out)
-        self.assertIn("status: в работе", self.text("T-01"))
-        rewrite(self.root, "T-01", {"- [ ] AC1": "- [x] AC1", "- [ ] ST1": "- [x] ST1",
-                                     "## Доказательства\n\n—": "## Доказательства\n\npytest: 1 passed"})
-        code, out = run(self.root, "review", "T-01", "--pr", "https://github.com/o/r/pull/7")
-        self.assertEqual(code, 0, out)
-        self.assertIn("T-01 → `на проверке`  (pr https://github.com/o/r/pull/7)", out)
-        code, out = run(self.root, "close", "T-01")
-        self.assertEqual(code, 1)
-        self.assertIn("не подтверждена", out)
-        self.assertIn("status: на проверке", self.text("T-01"))
-        code, out = run(self.root, "reopen", "T-01", "--reason", "правки по MT1")
-        self.assertEqual(code, 0, out)
-        text = self.text("T-01")
-        self.assertIn("status: в работе\n", text)
-        self.assertIn("pr: https://github.com/o/r/pull/7\n", text)
-        self.assertIn("Возвращена в работу: правки по MT1", text)
-        self.assertEqual(run(self.root, "review", "T-01", "--pr", "https://github.com/o/r/pull/7")[0], 0)
-        rewrite(self.root, "T-01", {"- [ ] MT1 — открыть экран → виден результат": "- [x] MT1 — открыть экран → виден результат — Димон, 25.12.2026"})
-        code, out = run(self.root, "close", "T-01")
-        self.assertEqual(code, 0, out)
-        text = self.text("T-01")
-        self.assertIn("status: закрыта\n", text)
-        self.assertIn("closed: %s\n" % taskflow.today(), text)
-        self.assertEqual(run(self.root, "validate")[0], 0)
+        git = git_repo(self.root)
+        make(self.root, 'T-01', status='в работе', owner='а', branch='feat/T-01-demo')
+        git('add','.')
+        git('commit','-qm','fixture')
+        git('switch','-qc','feat/T-01-demo')
+        pr = 'https://github.com/o/r/pull/42'
+        self.assertIn('ссылка', exit_code(self.root,'review','T-01','--pr','42'))
+        self.assertEqual(run(self.root,'review','T-01','--pr',pr)[0],1)
+        rewrite(self.root,'T-01',{'[ ] AC1':'[x] AC1','[ ] ST1':'[x] ST1','## Доказательства':'## Доказательства\nпроверено'})
+        self.assertEqual(run(self.root,'review','T-01','--pr',pr)[0],0)
+        self.assertIn('принята', exit_code(self.root,'close','T-01'))
+        self.assertEqual(run(self.root,'reopen','T-01','--reason','требуются изменения')[0],0)
+        self.assertIn('status: в работе', self.text('T-01'))
+        self.assertIn('Возвращена в работу: требуются изменения', self.text('T-01'))
+        self.assertEqual(run(self.root,'review','T-01','--pr',pr)[0],1)
 
     def test_release_and_cancel_clear_fields_and_keep_reason(self):
         make(self.root, "T-01")
@@ -593,24 +578,21 @@ class Transitions(unittest.TestCase):
         self.assertIn("Освобождена: нет времени\n- Отменена: Дублирует A-01", self.text("T-01"))
         self.assertEqual(run(self.root, "validate")[0], 0)
 
-    def test_reopen_from_closed_clears_date_and_keeps_confirmation(self):
-        make_closed(self.root, "T-01")
-        code, out = run(self.root, "reopen", "T-01", "--reason", "регрессия на проде")
-        self.assertEqual(code, 0, out)
-        text = self.text("T-01")
-        self.assertIn("status: в работе\n", text)
-        self.assertIn("closed: —\n", text)
-        self.assertIn("Возвращена в работу: регрессия на проде", text)
-        self.assertEqual(run(self.root, "validate")[0], 0)
-        code, out = run(self.root, "review", "T-01", "--pr", "https://github.com/o/r/pull/1")
-        self.assertEqual(code, 0, out)
-        code, out = run(self.root, "close", "T-01")
-        self.assertEqual(code, 0, out)
-        self.assertIn("closed: %s\n" % taskflow.today(), self.text("T-01"))
+    def test_reopen_from_closed_clears_date_and_archives_confirmation(self):
+        make_closed(self.root,'T-01')
+        self.assertEqual(run(self.root,'reopen','T-01','--reason','регрессия')[0],0)
+        current, history = self.text('T-01').split('## История')
+        for item in ('status: готова','closed: —','owner: —','branch: —','pr: —','[ ] MT1'):
+            self.assertIn(item,current)
+        self.assertNotIn('лог серии', current)
+        self.assertIn('лог серии', history)
+        self.assertIn('Оператор, 25.12.2026', history)
+        self.assertNotIn('Оператор, 25.12.2026', current)
+        self.assertIn('только из',exit_code(self.root,'review','T-01','--pr','https://example.org/1'))
 
     def test_transitions_refuse_wrong_status_or_missing_card(self):
         make(self.root, "T-01")
-        self.assertIn("`close` — только из `на проверке`, а `T-01` сейчас `свободна`", exit_code(self.root, "close", "T-01"))
+        self.assertIn("`close` — только из `принята`, а `T-01` сейчас `свободна`", exit_code(self.root, "close", "T-01"))
         self.assertIn("`review` — только из `в работе`", exit_code(self.root, "review", "T-01", "--pr", "https://x/1"))
         make_closed(self.root, "A-01")
         self.assertIn("`cancel` — только из", exit_code(self.root, "cancel", "A-01", "--reason", "x"))
@@ -661,12 +643,12 @@ class InitNew(unittest.TestCase):
         self.assertEqual(out.strip(), "taskflow: docs/backlog/ уже есть")
         # Хук работает: битая карточка не коммитится, целая — коммитится
         make(self.root, "T-01", st="—")
-        git("add", "docs/backlog/cards/T-01.md")
+        git("add", "docs/backlog")
         bad = subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "bad"], capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("коммит отменён", bad.stdout + bad.stderr)
         make(self.root, "T-01")
-        git("add", "docs/backlog/cards/T-01.md")
+        git("add", "docs/backlog")
         good = subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "good"], capture_output=True, text=True)
         self.assertEqual((good.returncode, good.stderr.strip()), (0, ""), good.stderr)
 
@@ -683,7 +665,7 @@ class InitNew(unittest.TestCase):
         self.assertIn("## Ссылки", text)
         self.assertIn("type: infra", text)
         self.assertEqual(code, 0)
-        self.assertIn("скелет красный", out)
+        self.assertIn("Черновик", out)
 
     def test_new_reports_bad_template_and_unknown_dependency_without_traceback(self):
         run(self.root, "init")
@@ -734,7 +716,7 @@ class InitNew(unittest.TestCase):
         run(self.root, "init")
         code, out = run(self.root, "new", "--title", "Кнопка", "--prefix", "WN")
         self.assertEqual(code, 0, out)
-        for frag in ("WN-01: есть пустой критерий приёмки", "WN-01: есть пустая самопроверка", "WN-01: есть пустая проверка оператором"):
+        for frag in ("Черновик", "ready WN-01"):
             self.assertIn(frag, out)
         code, out = run(self.root, "new", "--title", "Кнопка открытия", "--priority", "P1",
                         "--files", "./src//a.py, tests/test_a.py/", "--strict")
@@ -742,7 +724,7 @@ class InitNew(unittest.TestCase):
         self.assertTrue(path.is_file())
         self.assertEqual(code, 1, "--strict: красный скелет даёт exit 1")
         text = path.read_text(encoding="utf-8")
-        self.assertIn("status: свободна", text)
+        self.assertIn("status: черновик", text)
         self.assertIn("files: [src/a.py, tests/test_a.py]", text)
         self.assertIn("depends_on: []", text)
         self.assertIn("# T-01 · Кнопка открытия", text)
