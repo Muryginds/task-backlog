@@ -16,7 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 BACKLOG = Path("docs/backlog")
 CARDS = BACKLOG / "cards"
@@ -80,17 +80,19 @@ def find_root():
     """По умолчанию корень Git; вне репозитория — текущий каталог."""
     cwd = Path.cwd()
     try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, check=True).stdout.removesuffix(b'\n')
     except (OSError, subprocess.CalledProcessError):
         return cwd
-    top = Path(top)
+    top = Path(os.fsdecode(top)).resolve()
+    if not cwd.is_relative_to(top):
+        sys.exit('taskflow: текущий каталог вне корня Git')
     return top
 
 
 def git(root, *args):
     """Вывод git-команды в каталоге root или None, если git недоступен или команда ошиблась."""
     try:
-        return subprocess.run(["git"] + list(args), cwd=str(root), capture_output=True, text=True, check=True).stdout.strip()
+        return subprocess.run(["git"] + list(args), cwd=str(root), capture_output=True, check=True).stdout.removesuffix(b'\n').decode()
     except (OSError, subprocess.CalledProcessError):
         return None
 
@@ -147,9 +149,9 @@ def main(argv=None, root=None):
     parser.add_argument("--version", action="version", version="taskflow " + __version__)
     parser.add_argument("--root", type=Path, default=None, help="корень проекта (по умолчанию текущий каталог или Git-корень)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    init = sub.add_parser("init", help="создать docs/backlog/; --vendor — копия скрипта в проект, --hooks — pre-commit")
+    init = sub.add_parser("init", help="создать docs/backlog/; --vendor — копия скрипта в проект, --hooks — проверки перед коммитом и слиянием")
     init.add_argument("--vendor", action="store_true", help="копировать taskflow.py в docs/backlog/ (для хуков и CI)")
-    init.add_argument("--hooks", action="store_true", help="pre-commit с validate (нужна копия скрипта: --vendor)")
+    init.add_argument("--hooks", action="store_true", help="pre-commit и pre-merge-commit с validate (нужна копия скрипта: --vendor)")
     init.add_argument('--dry-run', action='store_true')
     upgrade = sub.add_parser('upgrade', help='обновить неизменённую проектную копию')
     upgrade.add_argument('--dry-run', action='store_true')
@@ -186,9 +188,12 @@ def main(argv=None, root=None):
             view.add_argument('id')
         if command == 'unreserve':
             view.add_argument('--publish',action='store_true')
+            view.add_argument('--abort-cycle',metavar='UUID',help='отменить прерванное взятие из этой копии')
     sub.add_parser("next", help="что взять сейчас")
     validate = sub.add_parser("validate", help="проверить карточки")
-    validate.add_argument("--index", action="store_true")
+    mode = validate.add_mutually_exclusive_group()
+    mode.add_argument("--index", action="store_true")
+    mode.add_argument('--base', metavar='SHA', help='CI: проверить переходы от точной базы до HEAD')
     validate.add_argument("ids", nargs="*")
     sub.add_parser("board", help="перегенерировать доску")
     args = parser.parse_args(argv)
@@ -214,7 +219,7 @@ def dispatch(root, args):
     if args.cmd == "validate":
         if args.index:
             return validate_index(root, args.ids)
-        return cmd_validate(root, args.ids)
+        return cmd_validate(root, args.ids, base=args.base)
     if args.cmd == "init":
         return cmd_init(root, args.vendor, args.hooks, args.dry_run)
     if args.cmd == 'upgrade':
@@ -230,6 +235,18 @@ def filled(value):
     """Значение задано: не пустое и не заглушка `—`."""
     s = str(value if value is not None else "").strip()
     return bool(s) and s not in EMPTY
+
+
+def parse_paths(value, *, option='files'):
+    # Only the card format has an outer list. Quotes belong to the filename.
+    if option == 'files' and value.startswith('[') and value.endswith(']'):
+        value = value[1:-1]
+    if not value:
+        return []
+    paths = re.split(', *', value)
+    if any(not p or p.strip() != p or not p.isprintable() for p in paths):
+        raise CardError(f'{option}: пустой путь, управляющий символ или крайний пробел')
+    return paths
 
 
 def str_list(value):
@@ -260,7 +277,10 @@ def parse_frontmatter(text):
         key, raw = m.group(1), m.group(2).strip()
         if key in meta:
             raise CardError("frontmatter: ключ `%s` повторяется" % key)
-        meta[key] = str_list(raw) if raw.startswith("[") else raw.strip("'\"")
+        if key == 'files':
+            meta[key] = parse_paths(raw)
+        else:
+            meta[key] = str_list(raw) if raw.startswith("[") else raw.strip("'\"")
     raise CardError("frontmatter не закрыт `---`")
 
 
@@ -452,7 +472,7 @@ def valid_url(url):
 def validate_links(ac, st, mt, bad):
     labels, targets = set(), set()
     for kind, items in [('AC', ac), ('ST', st), ('MT', mt)]:
-        for _, line in items:
+        for marked, line in items:
             match = re.fullmatch(r'(' + kind + r'[1-9][0-9]*) — (.+)', line)
             if not match or match[1] in labels:
                 bad(f'{kind}: нужен уникальный номер и текст после тире')
@@ -460,7 +480,8 @@ def validate_links(ac, st, mt, bad):
             labels.add(match[1])
             if kind == 'AC':
                 continue
-            link = re.fullmatch(r'\[(AC\d+(?:, *AC\d+)*)\] (.+)→(.+)', SIGN.sub('',match[2]))
+            detail = SIGN.sub('',match[2]) if marked and kind == 'MT' else match[2]
+            link = re.fullmatch(r'\[(AC\d+(?:, *AC\d+)*)\] (.+)→(.+)', detail)
             if not link or not filled(link[2]) or not filled(link[3]):
                 bad(f'{match[1]}: ожидается [AC1] действие → результат')
                 continue
@@ -636,20 +657,25 @@ def validate_global(cards):
     errs, state = [], {}
     good = {cid for cid, c in cards.items() if "error" not in c}
 
-    def visit(cid, chain):
-        if state.get(cid) == 2:
-            return
-        if state.get(cid) == 1:
-            errs.append("цикл зависимостей: " + " → ".join(chain[chain.index(cid):] + [cid]))
-            return
-        state[cid] = 1
-        for dep in deps_of(cards[cid]):
-            if dep in good:
-                visit(dep, chain + [cid])
-        state[cid] = 2
-
-    for cid in sorted(good):
-        visit(cid, [])
+    for start in sorted(good):
+        if start in state:
+            continue
+        # Stack positions identify the active path. Finished vertices use -1.
+        stack = [(start, iter(deps_of(cards[start])))]
+        state[start] = 0
+        while stack:
+            cid, edges = stack[-1]
+            dep = next(edges, None)
+            if dep is None:
+                state[cid] = -1
+                stack.pop()
+            elif dep in good:
+                if dep not in state:
+                    state[dep] = len(stack)
+                    stack.append((dep, iter(deps_of(cards[dep]))))
+                elif state[dep] >= 0:
+                    cycle = [key for key, _ in stack[state[dep]:]] + [dep]
+                    errs.append('цикл зависимостей: ' + ' → '.join(cycle))
     branches = {}
     for i in sorted(good):
         if status_of(cards[i]) in ACTIVE:
@@ -755,9 +781,64 @@ def mentions(errs, ids):
     return [e for e in errs if any(p.search(e) for p in pats)]
 
 
-def cmd_validate(root, ids):
+def same_closure(root, card, ref):
+    """A comment-only change is not a new acceptance or closure."""
+    if status_of(card) != 'закрыта':
+        return False
+    name = str(CARDS / card['path'].name)
+    old = subprocess.run(['git', 'cat-file', 'blob', ref + ':' + name],
+                         cwd=root, capture_output=True)
+    if old.returncode:
+        return False
+    previous = read_card(card['path'], old.stdout)
+    return meta_of(previous) == meta_of(card) and previous.get('body') == card['body']
+
+
+def closure_error(root, card, ref, base=None):
+    """Check the tree that integrated this closure, not today's unrelated work."""
+    expected = meta_of(card).get('revision')
+    if status_of(card) != 'закрыта' or not filled(expected):
+        return None
+    path = str(CARDS / card['path'].name)
+    cid = cid_of(card)
+    if base and not same_closure(root,card,base):
+        # CI compares the actual candidate, including commits after the close.
+        tree = ref
+    else:
+        # Walk past archival comments, always on the integrating side of merges.
+        while True:
+            tree = git(root,'log','-1','--first-parent','--diff-merges=first-parent',
+                       '--no-renames','--format=%H','--no-patch',ref,'--',path)
+            if not tree:
+                return f'{cid}: не удалось проверить историю закрытия'
+            ref = tree + '^1'
+            if not same_closure(root,card,ref):
+                break
+    if revision(root,card,tree) != expected:
+        return f'{cid}: revision при закрытии не совпадает с результатом интеграции'
+    return None
+
+
+def cmd_validate(root, ids, *, base=None, snapshot=False):
     cards = load_cards(root)
     errs = validate_all(cards)
+    head = None if snapshot else git(root,'rev-parse','--verify','HEAD')
+    if base is not None:
+        if (not head or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', base)
+                or git(root,'rev-parse','--verify',base+'^{commit}') != base
+                or git(root,'merge-base','--is-ancestor',base,head) is None):
+            raise CardError('нужен полный SHA доступной базы, предка HEAD')
+        if git(root,'status','--porcelain','--untracked-files=all','--',str(CARDS),str(CONFIG)) != '':
+            raise CardError('проверка --base требует чистую очередь из HEAD')
+    if head and not errs:
+        for cid,card in cards.items():
+            if (ids and cid not in ids) or status_of(card) != 'закрыта':
+                continue
+            if not base and git(root,'rev-parse','--verify',head+':'+rel(card['path'],root)) != git(root,'hash-object','--',rel(card['path'],root)):
+                continue  # Uncommitted edits are checked by validate --index.
+            error = closure_error(root,card,head,base)
+            if error:
+                errs.append(error)
     errs += ["нет карточки `%s`" % i for i in ids if i not in cards]
     if ids:
         errs = mentions(errs, ids)
@@ -955,8 +1036,12 @@ def replace_section(text, name, transform):
 
 def reset_checks(text, card):
     def clear(body):
-        body = re.sub(r'(?m)^(\s*-\s+)\[[xX]\]', r'\1[ ]', body)
-        return '\n'.join(SIGN.sub('', line) if CHECK_RE.match(line) else line for line in body.split('\n'))
+        def reset(match):
+            line = match[0]
+            if name == 'Проверки оператором':
+                line = SIGN.sub('', line)
+            return re.sub(r'\[[xX]\]', '[ ]', line, count=1)
+        return re.sub(r'(?m)^[ \t]*-[ \t]+\[[xX]\].*$', reset, body)
     fields = ('Критерии приёмки', 'Самопроверки', 'Проверки оператором', 'Доказательства')
     record = [f'{today()} · {status_of(card)}']
     m = meta_of(card)
@@ -1030,9 +1115,9 @@ def cmd_transition(root, args):
     if cmd in ('review','accept') and git(root,'branch','--show-current') != meta_of(card).get('branch'):
         raise CardError('переключитесь на ветку задачи')
     if cmd in ('take','review','accept','close') and git(root,'rev-parse','--git-dir') is not None:
-        committed = git(root,'show','HEAD:'+str(CONFIG))
-        if committed and tomllib.loads(committed).get('execution',{}).get('parallel_tasks') and not shared:
-            raise CardError('нельзя отключить общую бронь незакоммиченной правкой')
+        conflict = policy_conflict(root,cards)
+        if conflict:
+            raise CardError(conflict)
     if shared and cmd in ('review','accept','close'):
         live = Ledger(root,cards)
         row = live.claim(cid)
@@ -1063,7 +1148,7 @@ def cmd_transition(root, args):
         changes.update(owner=owner, branch=branch)
         if shared:
             live = Ledger(root,cards)
-            # Only an exact retry can reuse a published cycle (checked in reserve).
+            # Reuse requires matching local intent, identity and scope in reserve.
             prior = live.claim(cid)
             changes['cycle'] = prior['cycle'] if prior else uuid.uuid4().hex
     elif cmd == "review":
@@ -1117,11 +1202,12 @@ def cmd_transition(root, args):
         print("taskflow: `%s` не выполнен — карточка не проходит проверку для `%s`:" % (cmd, to))
         return report(errs)
     if shared and cmd == 'take':
-        reserve(live, cards, cid, card)
+        intent = reserve(live, cards, cid, card)
         try:
             atomic(path, raw, before)
         except (OSError,CardError) as e:
             raise CardError(f'бронь записана, карточка нет: {e}; сверьте blocked и повторите take') from e
+        intent.unlink()
     else:
         atomic(path, raw, before)
     extra = ", ".join("%s %s" % (k, changes[k]) for k in ("owner", "branch", "pr", "closed") if k in changes)
@@ -1139,6 +1225,7 @@ def cmd_transition(root, args):
 
 STAMP = BACKLOG / '.taskflow.sha256'
 HOOK = HOOKS / 'pre-commit'
+CHECK_HOOKS = (HOOK, HOOKS / 'pre-merge-commit')
 CONFIG = BACKLOG / 'config.toml'
 
 
@@ -1153,38 +1240,44 @@ def validate_index(root, ids):
             raise CardError('не удалось прочитать индекс Git')
         return result.stdout
 
-    entries = fetch('ls-files', '--stage', '-z', '--', str(CARDS), str(CONFIG))
+    # ls-files includes intent-to-add placeholders that cannot enter a commit.
+    tree = fetch('write-tree').decode('ascii').strip()
+    entries = fetch('ls-tree', '-r', '-z', tree, '--', str(CARDS), str(CONFIG))
     with tempfile.TemporaryDirectory() as tmp:
         snapshot = Path(tmp)
-        (snapshot / CARDS).mkdir(parents=True)
         for entry in entries.split(b'\0'):
             if not entry:
                 continue
             fields, name = entry.split(b'\t', 1)
-            mode, oid, stage = fields.split()
+            mode, kind, oid = fields.split()
             path = Path(name.decode())
             if path != CONFIG and path.parent != CARDS:
                 raise CardError('вложенный путь в cards/ не поддерживается')
-            if mode not in (b'100644', b'100755') or stage != b'0':
+            if mode not in (b'100644', b'100755') or kind != b'blob':
                 raise CardError(f'необычный файл или конфликт в индексе: {path}')
+            (snapshot / path).parent.mkdir(parents=True, exist_ok=True)
             (snapshot / path).write_bytes(fetch('cat-file', 'blob', oid.decode('ascii')))
         # Check only transitions staged now. Historical approvals do not freeze later work.
-        changed = set(fetch('diff', '--cached', '--name-only', '--no-renames', '-z', '--', str(CARDS)).split(b'\0'))
+        head = git(root,'rev-parse','--verify','HEAD')
+        changed = set(fetch('diff', '--name-only', '--no-renames', '-z', head, tree,
+                            '--', str(CARDS)).split(b'\0')) if head else set()
         cards = load_cards(snapshot)
-        tree = None
         for cid, card in cards.items():
             if ids and cid not in ids:
                 continue
-            if str(card['path'].relative_to(snapshot)).encode() not in changed:
+            if head and (str(card['path'].relative_to(snapshot)).encode() not in changed
+                         or same_closure(root,card,head)):
+                if 'error' not in card:
+                    error = closure_error(root,card,head)
+                    if error:
+                        raise CardError(error)
                 continue
             expected = meta_of(card).get('revision')
             if status_of(card) not in ('на проверке', 'принята', 'закрыта') or not filled(expected):
                 continue
-            if tree is None:
-                tree = fetch('write-tree').decode().strip()
             if revision(root, card, tree) != expected:
                 raise CardError(f'{cid}: revision не совпадает с индексом; перепроверьте результат')
-        return cmd_validate(snapshot, ids)
+        return cmd_validate(snapshot, ids, snapshot=True)
 
 
 def upgrade_vendor(root, dry):
@@ -1218,7 +1311,7 @@ def checked(root,*args,data=None):
         raise CardError(f'таймаут git {args[0]}; сверьте origin перед повтором') from None
     if proc.returncode:
         raise CardError(f'git {args[0]}: проверьте доступ, занятость и состояние origin')
-    return proc.stdout.strip()
+    return proc.stdout.removesuffix('\n')
 
 
 class Ledger:
@@ -1264,6 +1357,28 @@ class Ledger:
             atomic(path,uuid.uuid4().hex.encode(),mode=0o600)
         return path.read_text().strip()
 
+    def intent_path(self, cid):
+        path = Path(checked(self.root,'rev-parse','--absolute-git-dir')) / ('taskflow-pending-' + cid)
+        guard(path)
+        return path
+
+    def pending(self, cid, claim):
+        path = self.intent_path(cid)
+        return path.is_file() and json.loads(path.read_bytes()) == claim
+
+    def recovery_path(self, cid):
+        path = self.intent_path(cid).with_name('taskflow-recovered-' + cid)
+        guard(path)
+        return path
+
+    def recovered_source(self, cid, lock):
+        path = self.recovery_path(cid)
+        if path.is_file():
+            saved = json.loads(path.read_bytes())
+            if saved['claim'] == lock:
+                return saved['source']
+        return lock['source']
+
     def publish(self):
         root = self.root
         urls = checked(root,'remote','get-url','--push','--all','origin').splitlines()
@@ -1286,15 +1401,30 @@ class Ledger:
     def matches(self,card):
         return self.current(card) == checked(self.root,'hash-object','--',rel(card['path'],self.root))
 
+    def prerequisites(self, cards, card):
+        hits = []
+        if git(self.root,'rev-parse','--verify',self.tip+':'+str(CONFIG)) != checked(self.root,'hash-object','--',str(CONFIG)):
+            hits.append('настройки отличаются от основной ветки origin')
+        if git(self.root,'merge-base','--is-ancestor',self.tip,'HEAD') is None or not self.matches(card):
+            hits.append('сначала обновите ветку и карточку из основной ветки origin')
+        for dep in deps_of(card):
+            if not self.matches(cards[dep]):
+                hits.append('зависимость не подтверждена в origin: '+dep)
+            else:
+                error = closure_error(self.root, cards[dep], self.tip)
+                if error:
+                    hits.append('origin: ' + error)
+        return hits
+
     def conflicts(self,cid,card):
         hits = []
-        if not self.matches(card):
-            hits.append('карточка отличается от origin: обновите очередь')
         paths = files_of(card)
         branch = git(self.root,'branch','--show-current')
         for key,row in self.claims.items():
             if cid == key:
                 reason = 'задача занята'
+                if row['branch'] == branch and self.pending(cid,row):
+                    reason += ' · прервано: повторите take или проверьте --abort-cycle ' + row['cycle']
             elif row['branch'] == branch:
                 reason = 'занята текущая ветка; выберите отдельную ветку от базы'
             elif not paths or not row['files'] or any(paths_overlap(p,q) for p in paths for q in row['files']):
@@ -1303,6 +1433,18 @@ class Ledger:
                 continue
             hits.append(f"origin: {key} · {row['owner']} · {row['branch']} · {', '.join(row['files']) or 'весь проект'} · {reason}")
         return hits
+
+    def abort(self,cid,card,cycle):
+        lock = self.claim(cid)
+        if (not lock or lock['cycle'] != cycle or not self.pending(cid,lock)
+                or lock['worktree'] != self.identity() or status_of(card) not in FREE
+                or git(self.root,'branch','--show-current') != lock['branch']
+                or not self.matches(card) or meta_of(card).get('cycle') == cycle
+                or git(self.root,'rev-parse','--verify','HEAD:'+rel(card['path'],self.root)) != self.current(card)):
+            raise CardError('нет подтверждённого прерывания этой брони в исходной ветке')
+        del self.claims[cid]
+        self.publish()
+        self.intent_path(cid).unlink()
 
     def release(self,cid,card):
         lock = self.claim(cid)
@@ -1313,7 +1455,7 @@ class Ledger:
         if status_of(card) in FREE:
             # A checkout of the original free blob is not a release. A newer free
             # blob may already have reached the base by the time we unreserve.
-            if self.current(card) == lock['source']:
+            if self.current(card) == self.recovered_source(cid,lock):
                 if git(self.root,'branch','--show-current') != lock['branch'] or self.matches(card):
                     raise CardError('сначала выполните release в своей рабочей ветке')
             elif not self.matches(card):
@@ -1322,26 +1464,32 @@ class Ledger:
             raise CardError('сначала сверьте статус с основной веткой origin')
         del self.claims[cid]
         self.publish()
+        self.recovery_path(cid).unlink(missing_ok=True)
 
 
 def reserve(ledger,cards,cid,previous):
-    root = ledger.root
-    if git(root,'rev-parse','--verify',ledger.tip+':'+str(CONFIG)) != checked(root,'hash-object','--',str(CONFIG)):
-        raise CardError('настройки отличаются от основной ветки origin')
-    if git(root,'merge-base','--is-ancestor',ledger.tip,'HEAD') is None or not ledger.matches(previous):
-        raise CardError('сначала обновите ветку и карточку из основной ветки origin')
-    for dep in deps_of(previous):
-        if not ledger.matches(cards[dep]):
-            raise CardError('зависимость не подтверждена в origin: '+dep)
+    obstacles = ledger.prerequisites(cards,previous)
+    if obstacles:
+        raise CardError('; '.join(obstacles))
     record = {k:meta_of(cards[cid])[k] for k in ('branch','owner','cycle')}
     record.update(worktree=ledger.identity(create=True),source=ledger.current(previous),files=files_of(previous))
-    if ledger.claims.get(cid) == record:
-        return  # retry after a confirmed push but before the local atomic replacement
+    intent = ledger.intent_path(cid)
+    prior = ledger.claim(cid)
+    if prior and ledger.pending(cid,prior) and dict(record, source=prior['source']) == prior:
+        # Keep the remote claim and pending intent intact through another crash.
+        # Local release compares origin with the blob actually taken on retry.
+        receipt = ledger.recovery_path(cid)
+        atomic(receipt, json.dumps({'claim':prior, 'source':record['source']}).encode(),
+               receipt.read_bytes() if receipt.exists() else None, mode=0o600)
+        return intent
     conflicts = ledger.conflicts(cid,previous)
     if conflicts:
         raise CardError('; '.join(conflicts))
+    atomic(intent, json.dumps(record, sort_keys=True).encode(),
+           intent.read_bytes() if intent.exists() else None, mode=0o600)
     ledger.claims[cid] = record
     ledger.publish()
+    return intent
 
 
 DEFAULT_CONFIG = """[project]
@@ -1366,7 +1514,11 @@ def policy(root):
     file = root / CONFIG
     if not file.exists():
         return {}
-    rules = tomllib.loads(file.read_text(encoding='utf-8-sig'))
+    return parse_policy(root, file.read_text(encoding='utf-8'))
+
+
+def parse_policy(root, text):
+    rules = tomllib.loads(text.removeprefix('\ufeff'))
     supported = tomllib.loads(DEFAULT_CONFIG)
     supported['project']['base_branch'] = ''
     flat = {}
@@ -1387,6 +1539,14 @@ def policy(root):
     return flat
 
 
+def policy_conflict(root, cards):
+    if not cards.policy.get('parallel_tasks'):
+        committed = git(root,'show','HEAD:'+str(CONFIG))
+        if committed and parse_policy(root, committed).get('parallel_tasks'):
+            return 'нельзя отключить общую бронь незакоммиченной правкой'
+    return None
+
+
 def missing_in_base(root,cards,card):
     result = []
     for dep in deps_of(card):
@@ -1398,6 +1558,10 @@ def missing_in_base(root,cards,card):
         blob = git(root,'rev-parse','--verify',ref+':'+path)
         if not blob or git(root,'hash-object','--',path)!=blob:
             result.append(f'закрытие {dep} ещё не подтверждено в {ref}')
+        else:
+            error = closure_error(root,required,ref)
+            if error:
+                result.append(error)
     return result
 
 
@@ -1406,14 +1570,18 @@ def availability(root,cards):
         current = Ledger(root,cards)
         for cid,card in cards.items():
             if status_of(card) in FREE:
-                cards.obstacles[cid] = current.conflicts(cid,card)
+                cards.obstacles[cid] = current.prerequisites(cards,card) + current.conflicts(cid,card)
     else:
         branch = git(root,'branch','--show-current')
         for cid,names in foreign_branches(root,cards):
             cards.obstacles[cid] = ['уточнить занятость: ' + n for n in names if n != branch]
+    conflict = policy_conflict(root,cards)
     for cid,card in cards.items():
         if status_of(card) in FREE:
-            cards.obstacles.setdefault(cid,[]).extend(missing_in_base(root,cards,card))
+            reasons = cards.obstacles.setdefault(cid,[])
+            if conflict:
+                reasons.append(conflict)
+            reasons.extend(missing_in_base(root,cards,card))
 
 
 def inspect_queue(root,args):
@@ -1446,15 +1614,18 @@ def inspect_queue(root,args):
                 errors.append('проверьте локальные изменения скрипта и контрольную сумму')
         hooks = git(root,'config','--get','core.hooksPath')
         print('core.hooksPath:', hooks or 'по умолчанию')
-        if hooks == str(HOOKS) and (not os.access(root/HOOK,os.X_OK) or not script.is_file()):
-            errors.append('проверьте pre-commit и копию скрипта')
+        if hooks == str(HOOKS) and (any(not os.access(root/h,os.X_OK) for h in CHECK_HOOKS) or not script.is_file()):
+            errors.append('проверьте pre-commit, pre-merge-commit и копию скрипта')
     if errors:
         return report(errors)
     if cmd == 'unreserve':
         if not args.publish or not cards.policy.get('parallel_tasks'):
             raise CardError('нужен общий режим и --publish')
         ledger = Ledger(root,cards)
-        ledger.release(args.id,cards[args.id])
+        if args.abort_cycle is not None:
+            ledger.abort(args.id,cards[args.id],args.abort_cycle)
+        else:
+            ledger.release(args.id,cards[args.id])
         print(f'Бронь {args.id} снята')
         return 0
     if cmd in ('blocked','doctor','handoff','resume'):
@@ -1523,28 +1694,31 @@ def cmd_init(root, vendor=False, hooks=False, dry=False):
         if previous not in (None, str(HOOKS)):
             raise CardError('уже настроен core.hooksPath; подключите проверку вручную')
         guard(root / HOOKS)
-        guard(root / HOOK)
+        for hook in CHECK_HOOKS:
+            guard(root / hook)
         switch = previous is None
         if switch:
             current = Path(checked(root,'rev-parse','--path-format=absolute','--git-common-dir')) / 'hooks'
             if current.parent != Path(checked(root,'rev-parse','--absolute-git-dir')):
                 raise CardError('не меняйте общий hooksPath из дополнительного worktree')
+            managed = {root / h for h in CHECK_HOOKS}
             for folder in (current, root / HOOKS):
                 if folder.exists() and any(p.is_file() and not p.name.endswith('.sample') and
-                                           os.access(p, os.X_OK) and p != root / HOOK for p in folder.iterdir()):
+                                           os.access(p, os.X_OK) and p not in managed for p in folder.iterdir()):
                     raise CardError('существующие хуки Git: подключите проверку вручную')
         expected = template('pre-commit').encode()
-        if (root / HOOK).exists():
-            if (root / HOOK).read_bytes() != expected or not os.access(root / HOOK, os.X_OK):
-                raise CardError('другой или неисполняемый pre-commit; настройте вручную')
-        else:
-            pending[HOOK] = expected
+        for hook in CHECK_HOOKS:
+            if (root / hook).exists():
+                if (root / hook).read_bytes() != expected or not os.access(root / hook, os.X_OK):
+                    raise CardError(f'другой или неисполняемый {hook}; настройте вручную')
+            else:
+                pending[hook] = expected
         if (root / VENDOR).is_file() and (root / VENDOR).read_bytes() != Path(__file__).resolve().read_bytes():
             raise CardError('сначала проверьте версию проектного скрипта')
     if not dry:
         for path, data in pending.items():
             (root / path).parent.mkdir(parents=True, exist_ok=True)
-            atomic(root / path, data, mode=0o755 if path in (VENDOR, HOOK) else 0o644)
+            atomic(root / path, data, mode=0o755 if path in (VENDOR, *CHECK_HOOKS) else 0o644)
         if switch and (git(root, 'config', '--local', 'core.hooksPath', str(HOOKS)) is None or
                        git(root, 'config', '--get', 'core.hooksPath') != str(HOOKS)):
             raise CardError('не подключён core.hooksPath; проверьте git config')
@@ -1564,7 +1738,8 @@ def cmd_new(root, args):
     title = args.title.strip()
     if not title or title.startswith("[") or not title.isprintable():
         sys.exit("taskflow: title пуст, начинается с `[` или многострочный")
-    deps, files = str_list(args.depends), [norm_path(p) for p in str_list(args.files)]
+    deps = str_list(args.depends)
+    files = [norm_path(p) for p in parse_paths(args.files, option='--files')]
     unknown = [d for d in deps if d not in cards]
     if unknown:
         sys.exit("taskflow: зависимость %s не найдена — заведите её раньше (`new --prefix …`)"
@@ -1591,6 +1766,8 @@ def cmd_new(root, args):
     candidate = read_card(path, text.encode())
     if cid_of(candidate) != cid or 'error' in candidate:
         raise CardError('неверный шаблон: ID или структура')
+    if files_of(candidate) != files:
+        raise CardError('шаблон изменил список files')
     cards[cid] = candidate
     errors = validate_all(cards)
     if errors:
