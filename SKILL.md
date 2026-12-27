@@ -1,7 +1,7 @@
 ---
 name: task-backlog
 description: "Веди задачи в Git от постановки до приёмки и передачи."
-version: 1.1.0-dev.6
+version: 1.1.0
 author: Muryginds, Hermes Agent
 license: MIT
 platforms: [linux, macos]
