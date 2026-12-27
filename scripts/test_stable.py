@@ -34,6 +34,34 @@ class Stable(unittest.TestCase):
             self.assertEqual(p.returncode, 0 if ok else 1, out)
         return out
 
+    def test_kit_version_matches_both_languages(self):
+        import re
+        root = CLI.parents[1]
+        version = self.cli('--version').strip()
+        self.assertRegex(version, r'^taskflow [0-9]+\.[0-9]+\.[0-9]+(?:-[\w.-]+)?$')
+        for suffix in ('.md', '.ru.md'):
+            with self.subTest(suffix=suffix):
+                front = (root / ('SKILL' + suffix)).read_text(encoding='utf-8').split('---\n', 2)[1]
+                self.assertEqual(re.findall(r'^version: (\S+)$', front, re.M), [version.split()[1]])
+                log = (root / ('CHANGELOG' + suffix)).read_text(encoding='utf-8')
+                self.assertEqual(re.search(r'^## (\d\S*)', log, re.M)[1], version.split()[1])
+
+    def test_smoke_vendored_backlog(self):
+        self.cli('init', '--vendor')
+        vendor = self.r / tf.VENDOR
+        self.assertEqual(vendor.read_bytes(), CLI.read_bytes())
+        self.cli('new', '--title', 'Export CSV', '--files', 'report.csv', script=vendor)
+        self.assertIn('Цель', self.cli('ready', A, script=vendor, ok=False))
+        self.fill()
+        self.cli('ready', A, script=vendor)
+        self.assertIn('status: готова', self.p.read_text())
+        self.cli('validate', script=vendor)
+        self.cli('board', script=vendor)
+        board = (self.r / tf.README).read_bytes()
+        self.assertIn('T-01 | Export CSV', board.decode())
+        self.cli('board', script=vendor)
+        self.assertEqual((self.r / tf.README).read_bytes(), board)
+
     def test_existing_path_cannot_be_overwritten(self):
         make(self.r, A)
         self.p.write_text(self.p.read_text().replace('id: T-01', 'id: U-01'))
@@ -156,7 +184,7 @@ class Stable(unittest.TestCase):
         self.p.write_text(data.replace('MT1 —\n','MT1 — [AC1] экран → виден\n'))
 
     def test_invalid_approval_never_passes(self):
-        for mt in ['- [x] MT1 — экран — Владелец, 31.02.2026', '- [x] MT1 — экран 25.12.2026',
+        for mt in ['- [x] MT1 — экран — Владелец, 31.02.2001', '- [x] MT1 — экран 25.12.2001',
                    '- [x] MT1 — экран — Владелец, 01.01.2999', '- Не требуются: —',
                    '- Не требуются: <!-- пусто -->']:
             with self.subTest(mt=mt):
@@ -532,7 +560,7 @@ class Stable(unittest.TestCase):
         self.cli('close',A,ok=False)
 
     def test_malformed_date_and_symlink(self):
-        make_closed(self.r,A,closed='20261225')
+        make_closed(self.r,A,closed='20011225')
         self.cli('validate',ok=False)
         make(self.r,A,created='2099-12-01')
         self.cli('validate',ok=False)

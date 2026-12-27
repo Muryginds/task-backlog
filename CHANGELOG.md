@@ -2,6 +2,13 @@
 
 **English** | [Русский](CHANGELOG.ru.md)
 
+## 1.1.1 — 2026-12-27
+
+- The English and Russian guides now show how to preview setup and resume a task in a new chat. The skill separates single tasks, bounded batches and recovery.
+- The guides use `cmp` to check a project copy against a trusted CLI and explain the OpenSSH requirement for signed reviews.
+- GitHub Actions covers Ubuntu and macOS with Python 3.11–3.14. Tests now check version consistency, the vendored CLI workflow and date boundaries. The command timeout test no longer counts Git setup time.
+- No changes to the card format or CLI behavior. The version bump changes the CLI checksum. If you upgrade a pinned copy, review the new checksum and rerun checks tied to the old executable.
+
 ## 1.1.0 — 2026-12-27
 
 Changes since 1.0.1:

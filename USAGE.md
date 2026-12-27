@@ -17,10 +17,15 @@ KIT=/path/to/task-backlog
 git status -sb
 python3 "$KIT/scripts/taskflow.py" init --dry-run --vendor
 python3 "$KIT/scripts/taskflow.py" init --vendor
-tf() { python3 -I docs/backlog/taskflow.py "$@"; }
+tf() {
+  cmp "$KIT/scripts/taskflow.py" docs/backlog/taskflow.py &&
+    python3 -I docs/backlog/taskflow.py "$@"
+}
 tf doctor
 tf validate
 ```
+
+`cmp` must exit with code 0. If the files differ or can’t be read, stop and inspect the copies. Matching versions, a project checksum or a successful `upgrade --dry-run` do not establish trust. The preview can succeed even when an update is needed.
 
 The `tf` function lasts for the current shell session. If you omit `--vendor`, run `python3 "$KIT/scripts/taskflow.py"` from the project root instead. Put `--root /path/to/project` before the subcommand. Use the full kit for `init` and `upgrade`. Never enable hooks from an unverified repository.
 
@@ -181,6 +186,8 @@ Before `review`, add a separate line under `Доказательства` (Evide
 Before claiming a task, update the work branch from the agreed base branch. If you find `assume-unchanged` or `skip-worktree` flags, inspect the index rather than clearing the flags automatically. After a failure, check `show`, `blocked`, the work branch, and the claim cycle. If the card already records the claim, don’t claim it again. When a completed claim is removed normally, `unreserve` deletes only the matching marker for that cycle. It leaves any other marker in place.
 
 ## 9. Test the skill itself
+
+The full suite needs `/usr/bin/ssh-keygen` with `-Y sign` and `-Y verify`. It checks version consistency in both languages and exercises `init`, `new`, `ready`, `validate` and `board` in a temporary Git repository.
 
 From the kit root, run:
 

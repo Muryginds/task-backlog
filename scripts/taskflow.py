@@ -20,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 BACKLOG = Path("docs/backlog")
 CARDS = BACKLOG / "cards"

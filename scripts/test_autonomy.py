@@ -40,7 +40,7 @@ class Start(unittest.TestCase):
         self.cli('init','--vendor')
         make(self.r, A, priority='P1', deps='T-04, T-05', files='app')
         make(self.r, B, priority='P2', files='api')
-        make(self.r, 'T-03', priority='P2', created='2025-01-02', files='src')
+        make(self.r, 'T-03', priority='P2', created='2000-01-02', files='src')
         make_closed(self.r, 'T-04', files='other')
         make(self.r, 'T-05', priority='P3', files='app2')
         self.commit()

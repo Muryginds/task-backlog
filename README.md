@@ -2,16 +2,31 @@
 
 **English** | [Русский](README.ru.md)
 
-With `task-backlog`, Hermes Agent tracks tasks in Git. Start a new chat and pick up where you left off. Each task card records what you agreed on, what’s been checked, and what to do next.
+`task-backlog` is a Hermes Agent skill that keeps your tasks in Git. Each task has a Markdown card in `docs/backlog/cards/` with the requirements, test results, and next step. The board shows what’s ready and what needs your input.
 
-## How it works
+## Pick up a task in a new chat
 
-Say you ask Hermes:
+> Add CSV export to the report. If the selected period has no data, export just the column headers.
 
-> Add CSV export to the report. If there’s no data for the selected period, include only the column headers.
+Hermes records both cases on the card and tests them. If you also want to check Cyrillic text in Excel on your computer, that check stays open until you confirm it.
 
-Hermes writes both requirements on the card, tests the export with and without data, and records the results. If you need to check that Excel displays Cyrillic text correctly on your computer, that check stays open until you confirm it.
+In a new chat, point Hermes to the repository and branch and ask:
 
-The board shows which tasks you can start now and which ones need your input. Cards live alongside your code in `docs/backlog/cards/`. You don’t need a separate issue tracker.
+> Continue T-01. What passed, and what do I still need to check?
 
-**[Set up your project](USAGE.md)** · [Card template](templates/card.md) · [Instructions for Hermes](SKILL.md) · [Changelog](CHANGELOG.md)
+## Try it in your repository
+
+From the project root, set `KIT` to the full path of a trusted copy of this skill. Preview the files without creating them:
+
+```sh
+KIT=/path/to/task-backlog
+python3 -I "$KIT/scripts/taskflow.py" init --dry-run --vendor
+```
+
+[Set up the backlog and create your first card](USAGE.md) · [Card template](templates/card.md) · [Instructions for Hermes](SKILL.md) · [Changelog](CHANGELOG.md)
+
+## Requirements
+
+- Linux or macOS, Python 3.11+, Git 2.35+. Native Windows isn’t supported. WSL hasn’t been tested.
+- The CLI works without Hermes. Messages, board labels, card headings, and statuses are in Russian. Write the task itself in any language.
+- For [signed reviews](references/quality.md), the CLI needs `/usr/bin/ssh-keygen` with `-Y verify`. The separate [invariant-check](https://github.com/Muryginds/invariant-check) skill is optional for everyday tracking.

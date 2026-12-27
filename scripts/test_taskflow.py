@@ -61,13 +61,14 @@ closed: {closed}
 {notes}
 """
 
-DEFAULTS = dict(status="свободна", type="feature", priority="P2", created="2026-12-25", deps="", files="", owner="—",
+# Keep the whole fixture timeline in the past, including subprocess and hook tests.
+DEFAULTS = dict(status="свободна", type="feature", priority="P2", created="2001-12-25", deps="", files="", owner="—",
                 branch="—", pr="—", closed="—",
                 ac="- [ ] AC1 — виден результат", st="- [ ] ST1 — команда: `pytest -q` → ожидаемо: `0 failed`",
                 mt="- [ ] MT1 — открыть экран → виден результат", evid="—", notes="—")
 CLOSED = dict(status="закрыта", owner="ассистент", branch="feat/x", pr="https://github.com/o/r/pull/1",
-              closed="2026-12-25", ac="- [x] AC1 — ок", st="- [x] ST1 — ок",
-              mt="- [x] MT1 — открыть — Оператор, 25.12.2026", evid="лог серии: 0 failed")
+              closed="2001-12-25", ac="- [x] AC1 — ок", st="- [x] ST1 — ок",
+              mt="- [x] MT1 — открыть — Оператор, 25.12.2001", evid="лог серии: 0 failed")
 ON_REVIEW = dict(CLOSED, status="на проверке", closed="—", mt="- [ ] MT1 — открыть экран")
 TAKEN = dict(status="в работе", owner="ассистент", branch="feat/x")
 
@@ -252,20 +253,36 @@ class Cards(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("T-01: `закрыта` требует `closed:`", out)
 
+    def test_fixture_and_acceptance_dates_with_an_earlier_clock(self):
+        from unittest.mock import patch
+        with patch.object(taskflow, 'today', return_value='2024-02-29'):
+            make_closed(self.root, 'T-01')
+            self.assertEqual(self.validate()[0], 0)
+            for day, expected in [('2024-02-28', 0), ('2024-02-29', 0), ('2024-03-01', 1)]:
+                with self.subTest(day=day):
+                    stamp = '.'.join(reversed(day.split('-')))
+                    make_closed(self.root, 'T-01', created='2024-02-28', closed=day,
+                                mt=f'- [x] MT1 — экран — QA, {stamp}')
+                    code, out = self.validate()
+                    self.assertEqual(code, expected, out)
+                    if expected:
+                        self.assertIn('closed `2024-03-01` из будущего', out)
+                        self.assertIn('недопустимая дата приёмки', out)
+
     def test_closed_date_is_real_and_not_before_created(self):
         make_closed(self.root, "T-01", closed="soon")
         code, out = self.validate()
         self.assertEqual(code, 1)
         self.assertIn("T-01: closed `soon` не дата YYYY-MM-DD", out)
-        make_closed(self.root, "T-01", closed="2026-01-01")
+        make_closed(self.root, "T-01", closed="2001-01-01")
         code, out = self.validate()
         self.assertEqual(code, 1)
-        self.assertIn("T-01: closed `2026-01-01` раньше created `2026-12-25`", out)
+        self.assertIn("T-01: closed `2001-01-01` раньше created `2001-12-25`", out)
         make_closed(self.root, "T-01", closed="2999-01-01")
         code, out = self.validate()
         self.assertEqual(code, 1)
         self.assertIn("T-01: closed `2999-01-01` из будущего", out)
-        make_closed(self.root, "T-01", created="2026-01-01", mt="- [x] MT1 — экран — QA, 01.01.2026", closed="2026-01-01")
+        make_closed(self.root, "T-01", created="2001-01-01", mt="- [x] MT1 — экран — QA, 01.01.2001", closed="2001-01-01")
         self.assertEqual(self.validate()[0], 0)
 
     def test_cancelled_requires_reason(self):
@@ -387,12 +404,12 @@ class Cards(unittest.TestCase):
         self.assertIn("T-01: зависимость `A-01` отменена — уберите её из depends_on или замените", out)
 
     def test_untaken_card_has_no_owner_branch_pr_closed(self):
-        make(self.root, "T-01", owner="ассистент", pr="https://x/1", closed="2026-12-25")
+        make(self.root, "T-01", owner="ассистент", pr="https://x/1", closed="2001-12-25")
         code, out = self.validate()
         self.assertEqual(code, 1)
         for key in ("owner", "pr", "closed"):
             self.assertIn("T-01: `свободна`: `%s` должен быть `—`" % key, out)
-        make(self.root, "T-01", status="в работе", owner="а", branch="feat/x", closed="2026-12-25")
+        make(self.root, "T-01", status="в работе", owner="а", branch="feat/x", closed="2001-12-25")
         code, out = self.validate()
         self.assertEqual(code, 1)
         self.assertIn("T-01: `closed` заполнена, а статус `в работе` — верните `—`", out)
@@ -409,12 +426,12 @@ class Cards(unittest.TestCase):
     def test_list_values_and_bom_do_not_crash(self):
         make(self.root, "T-01", title="[a, b]")
         path = self.root / taskflow.CARDS / "T-01.md"
-        path.write_text(path.read_text(encoding="utf-8").replace("created: 2026-12-25", "created: [2026-12-25]"),
+        path.write_text(path.read_text(encoding="utf-8").replace("created: 2001-12-25", "created: [2001-12-25]"),
                         encoding="utf-8")
         code, out = self.validate()
         self.assertEqual(code, 1)
         self.assertIn("T-01: title должен быть одной строкой", out)
-        self.assertIn("T-01: created `['2026-12-25']` не дата YYYY-MM-DD", out)
+        self.assertIn("T-01: created `['2001-12-25']` не дата YYYY-MM-DD", out)
         make(self.root, "T-01")
         path.write_text("\ufeff" + path.read_text(encoding="utf-8"), encoding="utf-8")
         self.assertEqual(self.validate()[0], 0)
@@ -477,8 +494,8 @@ class NextBoard(unittest.TestCase):
         self.assertEqual(code, 0, out)
         text = (self.root / taskflow.README).read_text(encoding="utf-8")
         self.assertTrue(text.startswith("# Очередь\n\n" + taskflow.BOARD_START))
-        for frag in ("## Свободна сейчас", "| T-01 | Задача T-01 | feature | P2 | 2026-12-25 |", "## В работе",
-                     "## На проверке", "## Закрыта", "| A-01 | Задача A-01 | 2026-12-25 | [#1](https://github.com/o/r/pull/1) |",
+        for frag in ("## Свободна сейчас", "| T-01 | Задача T-01 | feature | P2 | 2001-12-25 |", "## В работе",
+                     "## На проверке", "## Закрыта", "| A-01 | Задача A-01 | 2001-12-25 | [#1](https://github.com/o/r/pull/1) |",
                      "## Отменена"):
             self.assertIn(frag, text)
         self.assertTrue(text.rstrip().endswith(taskflow.BOARD_END))
@@ -496,7 +513,7 @@ class NextBoard(unittest.TestCase):
     def test_board_shows_last_ten_closed(self):
         self.readme()
         for n in range(1, 13):
-            make_closed(self.root, "A-%02d" % n, created="2026-01-01", mt="- [x] MT1 — экран — QA, 01.01.2026", closed="2026-%02d-01" % n)
+            make_closed(self.root, "A-%02d" % n, created="2001-01-01", mt="- [x] MT1 — экран — QA, 01.01.2001", closed="2001-%02d-01" % n)
         code, out = run(self.root, "board")
         self.assertEqual(code, 0, out)
         text = (self.root / taskflow.README).read_text(encoding="utf-8")
@@ -592,8 +609,8 @@ class Transitions(unittest.TestCase):
             self.assertIn(item,current)
         self.assertNotIn('лог серии', current)
         self.assertIn('лог серии', history)
-        self.assertIn('Оператор, 25.12.2026', history)
-        self.assertNotIn('Оператор, 25.12.2026', current)
+        self.assertIn('Оператор, 25.12.2001', history)
+        self.assertNotIn('Оператор, 25.12.2001', current)
         self.assertIn('только из',exit_code(self.root,'review','T-01','--pr','https://example.org/1'))
 
     def test_transitions_refuse_wrong_status_or_missing_card(self):

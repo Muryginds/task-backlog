@@ -372,10 +372,22 @@ class Cycle(unittest.TestCase):
     def test_deadline_truncates_test_and_skips_control(self):
         self.start();self.work();self.rules.write_text(self.rules.read_text().replace('verify.py','-c').replace('"-c"]','"-c", "import time; time.sleep(2)"]'))
         import time
-        deadline=time.monotonic()+0.55
-        def remaining(c):return max(0,int((deadline-time.monotonic())*10**9))
-        with patch.object(tf.LocalCycle,'left',remaining),self.assertRaisesRegex(SystemExit,'время'):
+        # The target is a timeout during the command, not during Git setup.
+        export = tf.check_export
+        deadline = None
+        def prepare(*args, **kwargs):
+            nonlocal deadline
+            export(*args, **kwargs)
+            if deadline is None:
+                deadline = time.monotonic() + 0.55
+        def remaining(c):
+            if deadline is None:
+                return 600 * 10**9
+            return max(0, int((deadline - time.monotonic()) * 10**9))
+        with patch.object(tf, 'check_export', prepare), patch.object(tf.LocalCycle, 'left', remaining), \
+                self.assertRaisesRegex(SystemExit, 'время'):
             tf.main(['cycle','check','batch','--expect',A,'--attempt','slow'],root=self.r)
+        self.assertIsNotNone(deadline)
         self.assertLess(time.monotonic()-deadline,1);self.assertEqual(len(list(self.store.glob('*/ST1.log'))),1)
         self.assertFalse(list(self.store.glob('*/ST1-control.log')))
         for args in (['resume','batch'],self.startargs):

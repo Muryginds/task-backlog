@@ -32,8 +32,8 @@ def path_checks():
 def decision_matrix():
     checked = allowed = 0
     labels = ('P1','P3','P9')
-    items = ('- [ ] MT1 — экран', '- [x] MT1 — экран — QA, 25.12.2026',
-             '- [x] MT1 — экран — QA, 31.02.2026','- [x] MT1 — экран 25.12.2026',
+    items = ('- [ ] MT1 — экран', '- [x] MT1 — экран — QA, 25.12.2001',
+             '- [x] MT1 — экран — QA, 31.02.2001','- [x] MT1 — экран 25.12.2001',
              '- Не требуются: только CLI','- Не требуются: <!--...-->','- Не требуются: —')
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
