@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Очередь в Git. Запуск: python3 taskflow.py [--root DIR] --help. См. USAGE.md."""
 import argparse
+import hmac
+import selectors
+import signal
+import time
 import datetime
 import os
 import re
@@ -16,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-__version__ = "1.0.1"
+__version__ = "1.1.0-dev.6"
 
 BACKLOG = Path("docs/backlog")
 CARDS = BACKLOG / "cards"
@@ -158,11 +162,18 @@ def main(argv=None, root=None):
     new = sub.add_parser("new", help="завести карточку")
     new.add_argument("--title", required=True)
     new.add_argument("--prefix")
+    new.add_argument("--key", help="устойчивый ключ результата для повторного импорта")
     new.add_argument("--type", default="feature")
     new.add_argument("--priority", choices=PRIORITIES)
     new.add_argument("--depends", default="", help="ID через запятую")
     new.add_argument("--files", default="", help="пути через запятую")
     new.add_argument("--strict", action="store_true", help="сохранить черновик, вернуть 1 до оформления")
+    check = sub.add_parser('check',allow_abbrev=False,help='выполнить разрешённые локальные проверки для ID')
+    check.add_argument('id')
+    start = sub.add_parser('take-next', allow_abbrev=False, help='из чистой базы создать ветку и взять первую доступную задачу')
+    start.add_argument('--expect', metavar='ID', help='отказ, если первой стала другая задача')
+    start.add_argument('--owner', help='исполнитель (по умолчанию git config user.name)')
+    start.add_argument('--publish', action='store_true', help='разрешить запись общей брони в origin')
     for cmd, (frm, to) in TRANSITIONS.items():
         hint = "`%s` → `%s`" % ("`/`".join(frm), to)
         if cmd == 'reopen':
@@ -189,6 +200,29 @@ def main(argv=None, root=None):
         if command == 'unreserve':
             view.add_argument('--publish',action='store_true')
             view.add_argument('--abort-cycle',metavar='UUID',help='отменить прерванное взятие из этой копии')
+    cycle = sub.add_parser('cycle',allow_abbrev=False,help='ограниченный локальный цикл A4')
+    steps = cycle.add_subparsers(dest='step',required=True)
+    for op in ('start','status','resume','check','review','stop'):
+        part = steps.add_parser(op,allow_abbrev=False,help={
+            'start':'новая серия; повтор показывает состояние без нового захвата',
+            'status':'после закрытия или обрыва: проверить decision и resume_argv без захвата',
+            'resume':'продолжить после проверки status (может взять задачу)',
+            'check':'запустить согласованную проверку', 'review':'передать на проверку',
+            'stop':'остановить серию без отката работы'}[op])
+        part.add_argument('key')
+        if op=='resume':
+            part.add_argument('--expect',help='ID из cycle status, вместе с --base-tip')
+            part.add_argument('--base-tip',help='полный SHA базы из cycle status, вместе с --expect')
+        if op=='start':
+            part.add_argument('--owner',required=True)
+            part.add_argument('--max-tasks',type=int,required=True)
+            part.add_argument('--seconds',type=int,required=True)
+        if op in ('check','review'):
+            part.add_argument('--expect',required=True)
+        if op=='check':
+            part.add_argument('--attempt',required=True)
+        if op=='review':
+            part.add_argument('--pr',default='—')
     sub.add_parser("next", help="что взять сейчас")
     validate = sub.add_parser("validate", help="проверить карточки")
     mode = validate.add_mutually_exclusive_group()
@@ -206,12 +240,21 @@ def main(argv=None, root=None):
                 guard(root / path)
             return dispatch(root, args)
     except BrokenPipeError:
+        if args.cmd in ('check','cycle'):
+            # A partial report is never a successful check, even through a pipe.
+            with open(os.devnull,'w') as sink:
+                os.dup2(sink.fileno(),sys.stdout.fileno())
+            sys.exit('taskflow: check: вывод прерван; проверьте журнал')
         raise
-    except (OSError, ValueError, CardError) as e:
+    except (OSError, ValueError, CardError, subprocess.TimeoutExpired) as e:
         sys.exit(f'taskflow: {e}')
 
 
 def dispatch(root, args):
+    if args.cmd == 'cycle':
+        return cmd_cycle(root,args)
+    if args.cmd == 'check':
+        return cmd_check(root,args.id)
     if args.cmd in VIEWS:
         return inspect_queue(root,args)
     if args.cmd == "new":
@@ -224,6 +267,8 @@ def dispatch(root, args):
         return cmd_init(root, args.vendor, args.hooks, args.dry_run)
     if args.cmd == 'upgrade':
         return upgrade_vendor(root, args.dry_run)
+    if args.cmd == 'take-next':
+        return cmd_take_next(root, args)
     if args.cmd in TRANSITIONS:
         return cmd_transition(root, args)
     return {"next": cmd_next, "board": cmd_board}[args.cmd](root)
@@ -676,6 +721,16 @@ def validate_global(cards):
                 elif state[dep] >= 0:
                     cycle = [key for key, _ in stack[state[dep]:]] + [dep]
                     errs.append('цикл зависимостей: ' + ' → '.join(cycle))
+    keys = {}
+    for cid in sorted(good):
+        key = meta_of(cards[cid]).get('result_key')
+        if key is not None:
+            if not valid_key(key):
+                errs.append(f'{cid}: неверный result_key')
+            elif key in keys:
+                errs.append(f'{cid}: result_key уже у {keys[key]}')
+            else:
+                keys[key] = cid
     branches = {}
     for i in sorted(good):
         if status_of(cards[i]) in ACTIVE:
@@ -701,12 +756,19 @@ def validate_all(cards):
 
 # ---------- очередь ----------
 
+def needs_scope(card):
+    # Pre-format queues had no mandatory scope. Leave their history readable.
+    return meta_of(card).get('format')=='1' and not files_of(card)
+
+
 def ready(cards, cid):
     return not blocked_reason(cards, cid)
 
 
 def blocked_reason(cards, cid):
     reasons = list(cards.obstacles.get(cid, []))
+    if needs_scope(cards[cid]):
+        reasons.append('уточните files')
     for dep in deps_of(cards[cid]):
         if dep in cards and status_of(cards[dep]) != 'закрыта':
             reasons.append(f'{dep} ({status_of(cards[dep])})')
@@ -848,6 +910,586 @@ def cmd_validate(root, ids, *, base=None, snapshot=False):
     return 0
 
 
+def queue_order(cards):
+    free = sorted((c for c in cards.values() if status_of(c) in FREE), key=sort_key)
+    return free, [c for c in free if ready(cards, cid_of(c))]
+
+
+def clean_start(root, base, branch, tip, *, intent=None):
+    if (git(root, 'symbolic-ref', '-q', 'HEAD') != 'refs/heads/' + branch or
+            git(root, 'rev-parse', '--verify', 'HEAD') != tip or
+            git(root, 'rev-parse', '--verify', 'refs/heads/' + base) != tip):
+        raise CardError(f'проверьте ветку {branch} и вершину базы {base}')
+    if git(root, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all',
+           '--ignore-submodules=none') != '':
+        raise CardError('нужна чистая рабочая копия и индекс, без новых файлов')
+    gitdir = Path(checked(root, 'rev-parse', '--absolute-git-dir'))
+    for marker in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG',
+                   'rebase-merge', 'rebase-apply', 'sequencer'):
+        if (gitdir / marker).exists():
+            raise CardError(f'сначала завершите операцию Git: {marker}')
+    if any(p != intent for p in gitdir.glob('taskflow-pending-*')):
+        raise CardError('возможен прерванный take: сверьте blocked, ветку и прежнюю бронь')
+
+
+def committed_queue(root, cards, tip):
+    # Status alone misses ignored new cards, sparse checkout and assume-unchanged.
+    raw = {rel(c['path'],root): c['raw'] for c in cards.values()}
+    if (root / CONFIG).is_file():
+        raw[str(CONFIG)] = (root / CONFIG).read_bytes()
+    tracked = {}
+    entries = checked(root, 'ls-tree', '-r', '-z', tip, '--', str(CARDS), str(CONFIG))
+    for row in entries.split('\0'):
+        if not row:
+            continue
+        info, name = row.split('\t', 1)
+        path = Path(name)
+        if path == CONFIG or (path.parent == CARDS and path.suffix == '.md' and not path.name.startswith('_')):
+            mode, kind, oid = info.split()
+            if mode not in ('100644','100755') or kind != 'blob':
+                raise CardError(f'необычный файл в HEAD: {name}')
+            tracked[name] = oid
+    if raw.keys() != tracked.keys():
+        raise CardError('состав очереди отличается от HEAD')
+    for name, data in raw.items():
+        # Compare the bytes just parsed, not the result of a project clean filter.
+        expected = tracked[name]
+        algorithm = 'sha256' if len(expected) == 64 else 'sha1'
+        blob = b'blob %d\0' % len(data) + data
+        if hashlib.new(algorithm, blob).hexdigest() != expected:
+            raise CardError(f'{name} отличается от HEAD')
+    if cards.policy != policy(root):
+        raise CardError('настройки изменились во время чтения')
+
+
+def visible_index(root, paths):
+    if git(root,'rev-parse','--git-dir') is None:
+        return
+    entries = checked(root, 'ls-files', '-v', '-z', '--', *paths)
+    for item in entries.split('\0'):
+        if item and (item[0].islower() or item[0]=='S'):
+            raise CardError(f'флаги индекса скрывают изменения {item[2:]}')
+
+
+def local_start(root, cards, base, tip, own=None):
+    known = git(root,'rev-parse','--verify','-q','refs/remotes/origin/'+base)
+    if known and known != tip:
+        raise CardError(f'локальная база отличается от известной origin/{base}')
+    refs = checked(root,'for-each-ref','--format=%(refname)','refs/heads','refs/remotes/origin')
+    for ref in refs.splitlines():
+        if ref in ('refs/heads/'+base, 'refs/heads/'+str(own), LEDGER):
+            continue
+        name = ref.removeprefix('refs/heads/').removeprefix('refs/remotes/origin/')
+        if any(name==f'feat/{cid}-work' for cid in cards):
+            raise CardError(f'сначала сверьте {name} и resume')
+        if not name or name in ('HEAD',base):
+            continue
+        # A manual branch need not be named like an automatic one. Inspect
+        # cards changed against the base; a retained released branch is OK.
+        changed = checked(root,'diff','--no-renames','--name-only','-z',tip,ref,'--',str(CARDS))
+        for path in changed.split('\0'):
+            if Path(path).parent!=CARDS or not path.endswith('.md') or Path(path).name.startswith('_'):
+                continue
+            data = git(root,'show',ref+':'+path)
+            if data is None:
+                continue  # Deleted on that branch.
+            other = read_card(root/path,data.encode())
+            if 'error' in other or status_of(other) in ACTIVE:
+                raise CardError(f'проверьте {name}: {Path(path).stem}, resume')
+
+
+# ---------- A4: one local, bounded continuation per Git repository ----------
+
+CYCLE_KEY = re.compile('[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}')
+CYCLE_HINTS = {
+    'reserved':'Сверьте ветку и карточку; resume продолжит только этот захват.',
+    'work':'Продолжайте ту же задачу. После коммита результата — cycle check.',
+    'verify':'Попытка не подтверждена. Сверьте журнал; повтор только с новым --attempt.',
+    'evidence':'Сверьте журнал, AC и доказательства, при необходимости получите подпись; затем cycle review.',
+    'acceptance':'Остановитесь. Передайте pending оператору и дождитесь решения именно по этой версии.',
+    'integration':'Остановитесь. Сверьте разрешения, интеграцию и закрытие в основной ветке.',
+    'next':'Сверьте разрешение и resume_argv. Продолжение — cycle resume, не повторный start.',
+    'limit':'Лимит задач достигнут. Не начинайте новую задачу.',
+    'expired':'Время исчерпано или часы изменились. Сверьте незавершённое; продолжение не разрешено.',
+    'stopped':'Цикл остановлен. Ветки и карточки сохранены. Сверьте состояние вручную.',
+}
+
+
+def cycle_decision(action, seconds_left, key, target=None, obstacle=None):
+    """An advisory command, never an authorization. Unknown states fail closed."""
+    hint = CYCLE_HINTS.get(action,'Неизвестное состояние. Остановитесь.')
+    if action in ('limit','expired','stopped') or action not in CYCLE_HINTS:
+        return 'stop',None,hint
+    if seconds_left<=0:
+        return 'stop',None,'Не осталось целой секунды. Не продолжайте.'
+    if action in ('next','reserved'):
+        if obstacle or not target:
+            return 'blocked',None,'Остановитесь и сверьте status: '+(obstacle or 'нет подтверждённой цели')
+        cid,tip = target
+        return 'resume',['cycle','resume',key,'--expect',cid,'--base-tip',tip],hint
+    decision = {'work':'work','verify':'inspect','evidence':'inspect',
+                'acceptance':'wait','integration':'wait'}
+    return decision[action],None,hint
+
+
+def cycle_left(seconds, started, seen, now):
+    # Both wall time (suspend) and monotonic time (wall clock adjustments).
+    if any(n<s for n,s in zip(now,seen)):
+        return 0
+    return max(0,seconds*1_000_000_000-max(n-s for n,s in zip(now,started)))
+
+
+def cycle_clock():
+    return [time.time_ns(),time.monotonic_ns()]
+
+
+def cycle_gate(used,maximum,left,open_task):
+    if left<=0:
+        return 'expired'
+    if open_task:
+        return 'continue'
+    return 'limit' if used>=maximum else 'next'
+
+
+def cycle_plan(root,cid,base,tip,card,owner):
+    # A missing personal policy is not permission to fall back to A2.
+    plans = []
+    for file in (quality_file(root),check_dir(root)/'taskflow-checks.toml'):
+        guard(file)
+        if not file.is_file() or file.stat().st_uid!=os.getuid() or file.stat().st_mode & 0o022:
+            raise CardError(f'cycle: нужен личный {file.name}')
+        plans.append(tomllib.loads(file.read_text('utf-8-sig')))
+    spec = plans[0].get('tasks')
+    spec = spec.get(cid) if isinstance(spec,dict) else None
+    if (meta_of(card).get('format')!='1' or not isinstance(spec,dict) or spec.get('base')!=tip
+            or spec.get('branch')!=base or not spec.get('regressions')):
+        raise CardError(f'cycle: согласуйте план A3 и базу для {cid}')
+    labels = [line.split()[0] for _,line in checklist(card_secs(card,'Самопроверки'))]
+    jobs = check_plan(plans[1],cid,labels)
+    bind_programs(root,jobs)
+    if set(plans[0])!={'tasks'} or not isinstance(spec['regressions'],dict):
+        raise CardError('cycle: проверьте настройки A3')
+    proposed = set()
+    for rule in spec['regressions'].values():
+        if not isinstance(rule,dict) or not isinstance(rule.get('covers'),list) or not all(
+                isinstance(p,str) for p in rule['covers']):
+            raise CardError('cycle: проверьте covers')
+        proposed.update(rule['covers'])
+    scope_paths(proposed,[norm_path(p) for p in files_of(card)])
+    control_plan(spec['regressions'],proposed,jobs)
+    quality_requirements(spec,jobs,card,owner)
+
+
+class LocalCycle:
+    def __init__(self,root,path,args):
+        self.root,self.path,self.args = root,path,args
+        guard(path)
+        if path.exists() and (not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_uid!=os.getuid()):
+            raise CardError('cycle: проверьте владельца и права журнала')
+        self.raw = path.read_bytes() if path.exists() else None
+        self.book = {'version':1,'active':None,'runs':{}}
+        if self.raw is not None:
+            try:
+                saved = json.loads(self.raw)
+                self.book = saved['book']
+                if (self.book['version']!=1 or saved['sha256']!=self.checksum()
+                        or not isinstance(self.book['runs'],dict)
+                        or self.book['active'] not in (None,*self.book['runs'])):
+                    raise ValueError
+            except (TypeError,KeyError,ValueError):
+                raise CardError('cycle: повреждён журнал, не перезапускайте работу') from None
+        self.run = self.book['runs'].get(args.key)
+        self.gitdir = str(check_dir(root))
+
+    def checksum(self):
+        return digest(json.dumps(self.book,sort_keys=True).encode())
+
+    def save(self):
+        data = json.dumps(dict(book=self.book,sha256=self.checksum()),sort_keys=True).encode()
+        atomic(self.path,data,self.raw,mode=0o600)
+        self.raw = data
+
+    def left(self):
+        r = self.run
+        now = cycle_clock()
+        remaining = cycle_left(r['seconds'],r['started'],r['seen'],now)
+        if remaining>0:
+            r['seen'] = now  # Compare successive samples even between journal writes.
+        return remaining
+
+    def end(self,reason):
+        self.run['end'] = reason
+        if self.book['active']==self.args.key:
+            self.book['active'] = None
+        self.save()
+
+    def budget(self, *, taking=False):
+        remaining = self.left()
+        if remaining<=0:
+            self.end('expired')
+            raise CardError('cycle: время истекло; проверьте cycle status и незавершённую работу')
+        if taking and self.args.step=='resume' and remaining<1_000_000_000:
+            raise CardError('cycle: для продолжения не осталось целой секунды; сверьте status')
+        return remaining/1_000_000_000
+
+    def emit(self,action):
+        r = self.run
+        action = r['end'] or action
+        target = obstacle = None
+        if action=='next' and len(r['taken'])>=r['maximum']:
+            action = 'limit'
+        if action in ('next','reserved'):
+            try:
+                current = r['current'] if action=='reserved' else None
+                branch = checked(self.root,'branch','--show-current')
+                args = argparse.Namespace(owner=r['owner'],publish=False,expect=current['id'] if current else None)
+                candidate = select_next(self.root,args,cycle=self,recover=branch!=r['base'] and bool(current))
+                card,base,tip,dest,_,_ = candidate
+                self.validate_target(card,base,tip,dest,current)
+                target = cid_of(card),tip
+            except (CardError,OSError,ValueError,subprocess.TimeoutExpired) as e:
+                obstacle = str(e) or 'не удалось проверить очередь'
+        left = 0 if action=='expired' else self.left()
+        if not r['end'] and left<=0:
+            action = 'expired'
+            if self.args.step!='status':
+                self.end(action)
+        seconds_left = left//1_000_000_000
+        decision,argv,hint = cycle_decision(action,seconds_left,self.args.key,target,obstacle)
+        current = r['current'] or {}
+        print(json.dumps(dict(key=self.args.key,action=action,task=current.get('id'),
+                              branch=current.get('branch'),owner=r['owner'],used=len(r['taken']),
+                              max_tasks=r['maximum'],seconds_left=seconds_left,
+                              attempt=current.get('attempt'),next=hint,decision=decision,resume_argv=argv),ensure_ascii=False),flush=True)
+        return int(action=='expired')
+
+    def validate_target(self,card,base,tip,branch,current):
+        r = self.run
+        cid = cid_of(card)
+        if base!=r['base']:
+            raise CardError('cycle: изменилась основная ветка')
+        cycle_plan(self.root,cid,base,tip,card,r['owner'])
+        if current:
+            if (current['id'],current['tip'],current['branch'],current['phase'])!=(cid,tip,branch,'reserved'):
+                raise CardError('cycle: другая задача или изменена база; остановитесь')
+        else:
+            if (len(r['taken'])>=r['maximum'] or cid in r['taken'] or
+                    git(self.root,'rev-parse','--verify','-q','refs/heads/'+branch)):
+                raise CardError('cycle: лимит или повтор задачи/ветки')
+
+    def guard_target(self,cid,tip):
+        a = self.args
+        if a.step=='resume' and a.expect is not None and (a.expect,a.base_tip)!=(cid,tip):
+            raise CardError('cycle: ожидался другой ID или изменилась база; повторите cycle status')
+
+    def prepare(self,card,base,tip,branch):
+        r = self.run
+        current = r['current']
+        cid = cid_of(card)
+        self.guard_target(cid,tip)
+        self.validate_target(card,base,tip,branch,current)
+        if not current:
+            self.budget(taking=True)
+            r['taken'].append(cid)
+            current = r['current'] = dict(id=cid,branch=branch,tip=tip,token=uuid.uuid4().hex,
+                                          phase='reserved',attempts=[],attempt=None,receipt=None,marker=None)
+            self.save()  # A slot is durably reserved BEFORE switch; never reassign on uncertainty.
+        self.budget(taking=True)
+        return current['token']
+
+    def context(self):
+        root = self.root
+        cards = load_cards(root)
+        errors = validate_all(cards)
+        if errors:
+            raise CardError('; '.join(errors))
+        base = cards.policy.get('base_branch') or base_branch(root)
+        if strict_review(root,cards,'parallel_tasks'):
+            raise CardError('cycle: общий режим требует отдельной сверки брони и разрешения; публикации нет')
+        common = self.path.parent
+        if (any(common.glob('taskflow-pending-*')) or any(common.glob('worktrees/*/taskflow-pending-*'))):
+            raise CardError('cycle: незавершённая бронь; сверьте blocked')
+        for ref in (LEDGER,'refs/remotes/origin/taskflow-reservations'):
+            if git(root,'rev-parse','--verify','-q',ref):
+                raw = git(root,'show',ref+':reservations.json')
+                if raw is None or json.loads(raw)!={'schema':1,'claims':{}}:
+                    raise CardError('cycle: сверьте известную ветку брони перед автономным стартом')
+        if checked(root,'for-each-ref','--format=%(refname)','refs/replace') or os.getenv('GIT_REPLACE_REF_BASE'):
+            raise CardError('cycle: нельзя использовать Git replace')
+        if self.run and base!=self.run['base']:
+            raise CardError('cycle: изменилась основная ветка')
+        return cards,base,checked(root,'branch','--show-current')
+
+    def advance(self,base,branch):
+        r = self.run
+        current = r['current']
+        gate = cycle_gate(len(r['taken']),r['maximum'],self.left(),bool(current))
+        if gate in ('expired','limit'):
+            self.end(gate)
+            return self.emit(gate)
+        if branch!=base and (not current or branch!=current['branch']):
+            raise CardError('cycle: проверьте основную ветку и предыдущую задачу')
+        args = argparse.Namespace(owner=r['owner'],publish=False,expect=current['id'] if current else None)
+        with contextlib.redirect_stdout(sys.stderr):
+            if cmd_take_next(self.root,args,cycle=self,recover=branch!=base):
+                raise CardError('cycle: захват не подтверждён')
+        cards,base,branch = self.context()
+        current = r['current']
+        if self.observe(cards,base,branch)!='work':
+            raise CardError('cycle: проверьте результат захвата')
+        current['phase']='taken'
+        self.save()
+        return self.emit('work')
+
+    def observe(self,cards,base,branch):
+        r = self.run
+        c = r['current']
+        if not c:
+            return 'next'
+        card = cards.get(c['id'])
+        if not card:
+            raise CardError('cycle: потеряна карточка; проверьте историю')
+        meta = meta_of(card)
+        status = status_of(card)
+        if c['phase']=='reserved' and status in FREE:
+            return 'reserved'
+        if (meta.get('autonomy')!=c['token'] or meta.get('owner')!=r['owner'] or
+                meta.get('branch')!=c['branch'] or meta.get('format')!='1'):
+            raise CardError('cycle: другая работа или исполнитель; сверьте show и history')
+        if status=='на проверке':
+            return 'acceptance'
+        if status=='принята':
+            return 'integration'
+        if status=='закрыта':
+            if branch!=base:
+                return 'integration'
+            if not c['receipt'] or meta.get('checked_run')!=c['receipt']:
+                raise CardError('cycle: нет подтверждённого cycle review этой версии')
+            tip = checked(self.root,'rev-parse','--verify','refs/heads/'+base)
+            clean_start(self.root,base,base,tip)
+            committed_queue(self.root,cards,tip)
+            integrated(self.root,card,base)
+            error = closure_error(self.root,card,tip)
+            if error or git(self.root,'merge-base','--is-ancestor',c['tip'],tip) is None:
+                raise CardError(error or 'cycle: потеряна история базы')
+            return 'next'
+        if status!='в работе' or branch!=c['branch']:
+            raise CardError('cycle: проверьте ветку задачи, другую задачу не брать')
+        if checked(self.root,'rev-parse','--verify','refs/heads/'+base)!=c['tip']:
+            raise CardError('cycle: изменилась база задачи')
+        if git(self.root,'merge-base','--is-ancestor',c['tip'],'HEAD') is None:
+            raise CardError('cycle: потеряна история базы в ветке задачи')
+        cycle_plan(self.root,c['id'],base,c['tip'],card,r['owner'])
+        if c['marker']:
+            try:
+                receipt = checked_run(self.root,card,peer=False)
+                if receipt.split(':')[0]==c['marker']:
+                    return 'evidence'
+            except (CardError,ValueError,OSError):
+                pass
+            return 'verify'
+        return 'work'
+
+    def perform(self,action,card):
+        a = self.args
+        c = self.run['current']
+        if not c or a.expect!=c['id'] or action not in ('work','verify','evidence'):
+            raise CardError('cycle: ожидаемый ID или этап не совпадает; проверьте status')
+        if a.step=='check':
+            if not CYCLE_KEY.fullmatch(a.attempt):
+                raise CardError('cycle: неверный --attempt')
+            if a.attempt in c['attempts']:
+                if a.attempt==c['attempt'] and action=='evidence':
+                    return self.emit(action)
+                raise CardError('cycle: эта попытка уже использована; сверьте журналы')
+            inputs = check_inputs(self.root,card)
+            if not inputs['quality'] or inputs['quality']['base']!=c['tip']:
+                raise CardError('cycle: обязателен согласованный A3')
+            self.budget()
+            c.update(attempt=a.attempt,marker=uuid.uuid4().hex,receipt=None)
+            c['attempts'].append(a.attempt)
+            self.save()
+            with contextlib.redirect_stdout(sys.stderr):
+                if cmd_check(self.root,c['id'],cycle=self,planned=inputs):
+                    raise CardError('cycle: проверьте результат check')
+            if checked_run(self.root,card,peer=False).split(':')[0]!=c['marker']:
+                raise CardError('cycle: не подтверждена текущая попытка')
+            return self.emit('evidence')
+        if action!='evidence':
+            raise CardError('cycle: нужен успешный cycle check текущей версии')
+        receipt = checked_run(self.root,card)
+        if receipt.split(':')[0]!=c['marker']:
+            raise CardError('cycle: изменилась попытка')
+        self.budget()
+        c['receipt'] = receipt
+        self.save()
+        with contextlib.redirect_stdout(sys.stderr):
+            step = argparse.Namespace(cmd='review',id=c['id'],pr=a.pr)
+            if cmd_transition(self.root,step,cycle=self):
+                raise CardError('cycle: передача не состоялась')
+        return self.emit('acceptance')
+
+    def execute(self):
+        a,r = self.args,self.run
+        if a.step=='resume' and (a.expect is None)!=(a.base_tip is None):
+            raise CardError('cycle: --expect и --base-tip указываются вместе')
+        if a.step=='start':
+            if (not 1<=a.max_tasks<=100 or not 1<=a.seconds<=86400 or not filled(a.owner)
+                    or not a.owner.isprintable() or a.owner!=a.owner.strip() or a.owner.startswith('[')):
+                raise CardError('cycle: нужны --owner, --max-tasks 1..100 и --seconds 1..86400')
+            if r and (r['owner'],r['maximum'],r['seconds'])!=(a.owner,a.max_tasks,a.seconds):
+                raise CardError('cycle: нельзя менять условия прежнего запуска')
+        if not r:
+            if a.step!='start' or self.book['active'] is not None:
+                raise CardError('cycle: неизвестный ключ или уже есть активный цикл; проверьте status')
+            started = cycle_clock()
+            cards,base,branch = self.context()
+            if branch!=base:
+                raise CardError('cycle: начните с основной ветки')
+            self.book['active'] = a.key
+            self.run = self.book['runs'][a.key] = dict(owner=a.owner,maximum=a.max_tasks,seconds=a.seconds,
+                started=started,seen=started,base=base,worktree=self.gitdir,taken=[],current=None,end=None)
+            return self.advance(base,branch)
+        if r['worktree']!=self.gitdir:
+            raise CardError('cycle: вернитесь в исходный worktree')
+        if r['end']:
+            if a.step in ('check','review'):
+                raise CardError('cycle: завершён')
+            return self.emit(r['end'])
+        if self.book['active']!=a.key:
+            raise CardError('cycle: несовпадение активного ключа')
+        if a.step=='stop':
+            self.end('stopped')
+            return self.emit('stopped')
+        if self.left()<=0:
+            return self.emit('expired')
+        if a.step not in ('status','start'):
+            self.save()
+        cards,base,branch = self.context()
+        action = self.observe(cards,base,branch)
+        if a.step in ('status','start'):
+            return self.emit(action)
+        if a.step in ('check','review'):
+            return self.perform(action,cards.get(a.expect))
+        if action!='next':
+            self.guard_target(r['current']['id'],r['current']['tip'])
+        if action=='next':
+            if len(r['taken'])>=r['maximum']:
+                self.end('limit')
+                return self.emit('limit')
+            # Keep the last closure as the durable anchor until prepare saves the next ID.
+            r['current']=None
+        if action in ('next','reserved'):
+            return self.advance(base,branch)
+        if r['current']['phase']=='reserved':
+            r['current']['phase']='taken'
+            self.save()
+        return self.emit(action)
+
+
+def cmd_cycle(root,args):
+    if not CYCLE_KEY.fullmatch(args.key) or checked(root,'rev-parse','--show-toplevel')!=str(root):
+        raise CardError('cycle: проверьте корень Git и ключ (буквы ASCII, цифры, дефис, подчёркивание)')
+    common = Path(checked(root,'rev-parse','--path-format=absolute','--git-common-dir'))
+    with serialized(common):
+        return LocalCycle(root,common/'taskflow-cycle.json',args).execute()
+
+
+def select_next(root, args, *, cycle=None, recover=False):
+    """Preflight under the caller’s lock; no reservation, switch or take."""
+    if git(root, 'rev-parse', '--show-toplevel') != str(root):
+        raise CardError('нужен корень Git')
+    cards = load_cards(root)
+    base = cards.policy.get('base_branch') or base_branch(root)
+    tip = checked(root, 'rev-parse', '--verify', 'refs/heads/' + base)
+    initial = cycle.run['current']['branch'] if recover else base
+    clean_start(root, base, initial, tip)
+    errors = validate_all(cards)
+    if errors:
+        raise CardError('; '.join(errors))
+    committed_queue(root, cards, tip)
+    shared = cards.policy.get('parallel_tasks', False)
+    if shared != args.publish:
+        raise CardError('--publish нужен только в общем режиме с разрешением на запись брони')
+    owner = args.owner if args.owner is not None else git(root, 'config', 'user.name')
+    if (not filled(owner) or not owner.isprintable() or owner != owner.strip() or
+            owner.startswith('[') or owner != owner.strip("'\"")):
+        raise CardError('укажите --owner: имя одной строкой')
+    if shared:
+        if not all(git(root, 'var', key) for key in ('GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT')):
+            raise CardError('для общей брони проверьте git user.name и user.email')
+    else:
+        if any(status_of(c) in ACTIVE for c in cards.values()):
+            raise CardError('уже есть активная работа: проверьте resume и pending')
+        local_start(root,cards,base,tip,initial)
+    ledger = availability(root, cards)
+    if shared:
+        if ledger.tip != tip:
+            raise CardError('локальная база отличается от origin')
+        identity = Path(checked(root,'rev-parse','--absolute-git-dir')) / 'taskflow-worktree'
+        if identity.exists():
+            mine = ledger.identity()
+            if any(row['worktree'] == mine for row in ledger.claims.values()):
+                raise CardError('у этой копии уже есть бронь: сверьте blocked и resume в её ветке')
+    _, candidates = queue_order(cards)
+    if not candidates:
+        if any(status_of(c) in FREE and needs_scope(c) for c in cards.values()):
+            raise CardError('уточните files, проверьте blocked')
+        raise CardError('нет доступных задач: проверьте blocked и pending')
+    card = candidates[0]
+    cid = cid_of(card)
+    if args.expect is not None and args.expect != cid:
+        raise CardError(f'первая доступная задача {cid}, не {args.expect}; повторите next')
+    if not files_of(card):
+        raise CardError(f'{cid}: для автоматического старта укажите files')
+    visible_index(root,[str(CARDS),str(CONFIG)])
+    branch = f'feat/{cid}-work'
+    if any(meta_of(c).get('branch') == branch and status_of(c) in ACTIVE for c in cards.values()):
+        raise CardError(f'ветка {branch} занята')
+    if shared and any(row['branch'] == branch for row in ledger.claims.values()):
+        raise CardError(f'ветка {branch} занята в origin')
+    clean_start(root, base, initial, tip)
+    return card,base,tip,branch,owner,ledger
+
+
+def cmd_take_next(root, args, *, cycle=None, recover=False):
+    """Select afresh under the lock, even after a successful status."""
+    card,base,tip,branch,owner,ledger = select_next(root,args,cycle=cycle,recover=recover)
+    cid = cid_of(card)
+    shared = args.publish
+    token = cycle.prepare(card,base,tip,branch) if cycle else None
+    try:
+        if not recover:
+            checked(root, 'switch', '--no-track', '-c', branch, tip)
+        clean_start(root, base, branch, tip)
+        fresh = load_cards(root)
+        errors = validate_all(fresh)
+        if errors:
+            raise CardError('; '.join(errors))
+        committed_queue(root, fresh, tip)
+        take = argparse.Namespace(cmd='take', id=cid, owner=owner, branch=branch, publish=shared,autonomy=token)
+
+        def verify_start(intent=None):
+            ref = 'refs/heads/' + base
+            if shared and checked(root, 'ls-remote', '--heads', 'origin', ref).split() != [tip, ref]:
+                raise CardError('база origin изменилась во время бронирования')
+            if not shared:
+                local_start(root,fresh,base,tip,branch)
+            visible_index(root,[str(CARDS),str(CONFIG)])
+            # Keep network waits outside the final local check/write interval.
+            clean_start(root, base, branch, tip, intent=intent)
+            if cycle:
+                cycle.context()
+                cycle_plan(root,cid,base,tip,card,owner)
+                clean_start(root,base,branch,tip)
+                cycle.budget(taking=True)
+
+        return cmd_transition(root, take, selected=fresh, snapshot=ledger, verify_start=verify_start)
+    except (OSError, ValueError, CardError, SystemExit) as exc:
+        raise CardError(f'{exc}; сверьте git status, {branch}, show {cid} и blocked; '
+                        'не берите другую задачу до сверки') from exc
+
+
 def cmd_next(root):
     cards = load_cards(root)
     errs = validate_all(cards)
@@ -855,8 +1497,7 @@ def cmd_next(root):
         return report(errs)
     availability(root,cards)
     print(summary(cards))
-    free = sorted((c for c in cards.values() if status_of(c) in FREE), key=sort_key)
-    now = [c for c in free if ready(cards, cid_of(c))]
+    free, now = queue_order(cards)
     print("\nСВОБОДНА СЕЙЧАС (зависимости закрыты):")
     for c in now:
         print("  %-6s %s  %s" % (cid_of(c), meta_of(c)["priority"], meta_of(c)["title"]))
@@ -1006,6 +1647,568 @@ def queue_path(name):
     return name in (str(README), str(CARDS)) or name.startswith(str(CARDS) + '/')
 
 
+# ---------- локальные свидетельства запуска ----------
+
+CHECK_LIMIT = 1024 * 1024
+
+
+def check_dir(root):
+    return Path(checked(root,'rev-parse','--absolute-git-dir'))
+
+
+def strict_review(root, cards, key='require_checks'):
+    if cards.policy.get(key):
+        return True
+    # Do not let a local edit or a feature commit turn off an agreed gate.
+    bases = {base_branch(root), cards.policy.get('base_branch')}
+    refs = ['HEAD'] + [prefix + b for b in sorted(bases - {None})
+                       for prefix in ('refs/heads/', 'refs/remotes/origin/')]
+    for ref in refs:
+        if git(root,'rev-parse','--verify','-q',ref) is None:
+            continue
+        if checked(root,'ls-tree',ref,'--',str(CONFIG)):
+            if parse_policy(root,checked(root,'show',ref+':'+str(CONFIG))).get(key):
+                return True
+    return False
+
+
+def check_plan(plan,cid,labels):
+    commands = plan.get('commands')
+    tasks = plan.get('tasks')
+    if not isinstance(tasks,dict) or not isinstance(commands,dict) or set(plan)!={'commands','tasks'}:
+        raise CardError('check: нужны таблицы tasks и commands')
+    mapping = tasks.get(cid)
+    if not labels or not isinstance(mapping,dict) or sorted(mapping)!=sorted(labels):
+        raise CardError('check: нужен точный набор ST: '+', '.join(labels))
+    result = {}
+    for label in labels:
+        name = mapping[label]
+        if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',name) or name not in commands:
+            raise CardError(f'check: {label}: нет разрешённой команды')
+        cmd = commands[name]
+        if not isinstance(cmd,dict) or set(cmd)!={'argv','timeout','expect'}:
+            raise CardError(f'check: {label}: нужны argv, timeout, expect')
+        argv,timeout,expect = cmd['argv'],cmd['timeout'],cmd['expect']
+        if not (isinstance(argv,list) and argv and all(type(a) is str and '\x00' not in a for a in argv)
+                and Path(argv[0]).is_absolute() and type(timeout) is int and 1<=timeout<=900
+                and type(expect) is str and expect.strip() and expect.isprintable()):
+            raise CardError(f'check: {label}: проверьте абсолютный argv, timeout 1..900 и строку expect')
+        result[label] = dict(cmd,name=name)
+    return result
+
+
+def check_contract(card):
+    # Recording observations after check is OK; rewriting an ST or its AC is not.
+    body = replace_section(card['body'],'Доказательства',lambda _: '\n')
+    if 'Следующий шаг' in card['secs']:
+        body = replace_section(body,'Следующий шаг',lambda _: '\n')
+    for section in ('Критерии приёмки','Самопроверки'):
+        body = replace_section(body,section,lambda s: re.sub(r'(?m)^([ \t]*-[ \t]+)\[[xX]\]',r'\1[ ]',s))
+    return digest(json.dumps([meta_of(card),body],sort_keys=True).encode())
+
+
+# ---------- A3: scope, live controls and independent review ----------
+
+
+def quality_file(root):
+    path = check_dir(root)/'taskflow-quality.toml'
+    guard(path)
+    return path
+
+
+def git_blob(root,commit,path):
+    process = subprocess.run(['git','--no-replace-objects','cat-file','blob',commit+':'+str(path)],
+                             cwd=root,capture_output=True,timeout=30)
+    if process.returncode:
+        raise CardError(f'quality: нет файла {path} в проверяемой версии')
+    return process.stdout
+
+
+def scope_paths(paths, declared):
+    if not paths:
+        raise CardError('quality: пустой diff результата')
+    for name in sorted(paths):
+        if (invalid_path(name) or name!=norm_path(name) or name.startswith(str(CARDS)+'/')
+                or name in (str(CONFIG),str(README)) or not any(
+                    name==p or name.startswith(p+'/') for p in declared)):
+            raise CardError(f'quality: вне согласованных files: {name!r}')
+    return sorted(paths)
+
+
+def agreed_diff(root,card,tip,base,branch):
+    if (not isinstance(base,str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})',base)
+            or branch!=(policy(root).get('base_branch') or base_branch(root))
+            or branch==meta_of(card).get('branch')):
+        raise CardError('quality: проверьте branch и полный SHA base')
+    local = 'refs/heads/'+branch
+    remote = 'refs/remotes/origin/'+branch
+    if (checked(root,'rev-parse','--verify',local)!=base or
+            git(root,'rev-parse','--verify','-q',remote) not in (None,base) or
+            git(root,'merge-base','--is-ancestor',base,tip) is None):
+        raise CardError('quality: base устарела или не входит в HEAD')
+    name = rel(card['path'],root)
+    prior = read_card(card['path'],git_blob(root,base,name))
+    if 'error' in prior or status_of(prior) not in ('готова','свободна'):
+        raise CardError('quality: нужна согласованная карточка в базе')
+    fixed = ('id','format','type','priority','depends_on','files','deleted','title')
+    if (any(meta_of(prior).get(k)!=meta_of(card).get(k) for k in fixed)
+            or any(card_secs(prior,k)!=card_secs(card,k) for k in ('Цель','Границы'))
+            or any([line for _,line in checklist(card_secs(prior,k))]!=
+                   [line for _,line in checklist(card_secs(card,k))]
+                   for k in ('Критерии приёмки','Самопроверки','Проверки оператором'))):
+        raise CardError('quality: условия не совпадают с постановкой в базе')
+    raw = subprocess.run(['git','--no-replace-objects','diff','--name-only','-z','--no-renames',
+                          '--no-ext-diff','--no-textconv','--ignore-submodules=none',base,tip,'--'],
+                         cwd=root,capture_output=True,timeout=30)
+    if raw.returncode:
+        raise CardError('quality: не удалось прочитать diff')
+    paths = set(raw.stdout.decode('utf-8').split('\0')) - {'',name}
+    for ref in (base,tip):
+        for p in (name,str(README)):
+            if p==name or p in paths:
+                if not checked(root,'ls-tree',ref,'--',p).startswith('100644 blob '):
+                    raise CardError('quality: изменён режим служебного файла '+p)
+    if str(README) in paths:
+        original = git_blob(root,base,README).decode('utf-8')
+        if original.count(BOARD_START)!=1 or original.count(BOARD_END)!=1 or original.index(BOARD_END)<original.index(BOARD_START):
+            raise CardError('quality: повреждены маркеры доски')
+        head,tail = original.split(BOARD_START)[0],original.split(BOARD_END)[1]
+        expected = head+BOARD_START+('\r\n' if '\r\n' in original else '\n')+render_board(load_cards(root))+BOARD_END+tail
+        if git_blob(root,tip,README)!=expected.encode():
+            raise CardError('quality: изменена доска, сверьте board и заголовок')
+        paths.remove(str(README))
+    return scope_paths(paths,[norm_path(p) for p in files_of(prior)])
+
+
+def control_plan(regressions,changed,jobs):
+    if not isinstance(regressions,dict) or not regressions:
+        raise CardError('quality: нужны обязательные regressions')
+    covered = set()
+    controls = {}
+    fields = {'command','covers','path','old','new','exit','failure'}
+    for label,rule in regressions.items():
+        if (label not in jobs or not isinstance(rule,dict) or set(rule)!=fields
+                or rule['command']!=jobs[label]['name']):
+            raise CardError(f'quality: обязательная регрессия {label}: проверьте команду и поля')
+        names = rule['covers']
+        if (not isinstance(names,list) or not names or not all(isinstance(p,str) for p in names)
+                or len(set(names))!=len(names) or not set(names)<=set(changed) or rule['path'] not in names):
+            raise CardError(f'quality: {label}: проверьте covers и path')
+        if not (all(type(rule[k]) is str for k in ('old','new','failure')) and rule['old']
+                and rule['old']!=rule['new'] and type(rule['exit']) is int and 1<=rule['exit']<=125
+                and rule['failure'].strip() and rule['failure'].isprintable()
+                and rule['failure']!=jobs[label]['expect']):
+            raise CardError(f'quality: {label}: неверный контроль')
+        covered.update(names)
+        controls[label+'-control'] = dict(jobs[label],control=rule)
+    if covered!=set(changed):
+        raise CardError('quality: нет регрессии для '+', '.join(sorted(set(changed)-covered)))
+    return controls
+
+
+def invariant_job(spec,jobs,regressions):
+    label = spec.get('invariant')
+    if not isinstance(label,str) or label not in jobs or label in regressions:
+        raise CardError('quality: нужен отдельный ST invariant-check')
+    job = jobs[label]
+    argv = job['argv']
+    runner = Path(__file__).resolve().with_name('check_grid.py')
+    if (len(argv)!=7 or argv[1:3]!=['-I','-B'] or not all(Path(p).is_absolute() for p in argv[3:6])
+            or Path(argv[0]).resolve()!=Path(sys.executable).resolve() or Path(argv[3]).resolve()!=runner
+            or Path(argv[4]).name!='invariants.py' or not re.fullmatch('[1-9][0-9]{0,5}',argv[6])
+            or int(argv[6])>100000 or job['expect']!=f'invariant-check EXHAUSTIVE {argv[6]}/{argv[6]}'
+            or job['external_files'][argv[4]]!=spec.get('engine_sha256')
+            or job['external_files'][argv[5]]!=spec.get('adapter_sha256')):
+        raise CardError('quality: проверьте invariant-check, адаптер, хеши и охват')
+
+
+def bind_programs(root,jobs):
+    for label,job in jobs.items():
+        executable = Path(job['argv'][0])
+        if (executable.resolve().is_relative_to(root) or not executable.is_file()
+                or not os.access(executable,os.X_OK)):
+            raise CardError(f'check: {label}: нужен исполняемый файл вне проекта')
+        with executable.open('rb') as f:
+            job['binary'] = hashlib.file_digest(f,'sha256').hexdigest()
+        job['external_files'] = {}
+        for arg in job['argv'][1:]:
+            path = Path(arg)
+            if not path.is_absolute():
+                continue
+            if path.resolve().is_relative_to(root) or not path.is_file():
+                raise CardError(f'check: {label}: абсолютный аргумент должен быть файлом вне проекта')
+            with path.open('rb') as f:
+                job['external_files'][arg] = hashlib.file_digest(f,'sha256').hexdigest()
+
+
+def quality_requirements(spec,jobs,card,owner):
+    if type(spec.get('critical')) is not bool or type(spec.get('algorithm')) is not bool:
+        raise CardError('quality: укажите critical и algorithm')
+    keys = {'branch','base','critical','algorithm','regressions'}
+    if spec['algorithm']:
+        keys.update(('invariant','engine_sha256','adapter_sha256'))
+        invariant_job(spec,jobs,spec['regressions'])
+    peer = None
+    if spec['critical'] or meta_of(card).get('priority')=='P1':
+        keys.update(('reviewer','public_key'))
+        user,key = spec.get('reviewer'),spec.get('public_key')
+        if not (isinstance(user,str) and re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',user)
+                and user.casefold()!=owner.strip().casefold()
+                and isinstance(key,str) and re.fullmatch(r'ssh-ed25519 [a-zA-Z0-9+/]{68}',key)):
+            raise CardError('quality: нужен отдельный reviewer и публичный ключ Ed25519')
+        peer = dict(reviewer=user,public_key=key)
+    if set(spec)!=keys:
+        raise CardError('quality: лишние или отсутствующие поля задачи')
+    return peer
+
+
+def quality_inputs(root,card,tip,jobs):
+    path = quality_file(root)
+    if not path.exists() and not strict_review(root,load_cards(root),'require_quality'):
+        return None
+    if not path.is_file() or path.stat().st_mode & 0o022 or path.stat().st_uid!=os.getuid():
+        raise CardError('quality: нужен личный taskflow-quality.toml')
+    raw = path.read_bytes()
+    plan = tomllib.loads(raw.decode('utf-8-sig'))
+    cid = cid_of(card)
+    if set(plan)!={'tasks'} or not isinstance(plan['tasks'],dict) or not isinstance(plan['tasks'].get(cid),dict):
+        raise CardError('quality: нет утверждённой постановки '+cid)
+    spec = plan['tasks'][cid]
+    changed = agreed_diff(root,card,tip,spec.get('base'),spec.get('branch'))
+    controls = control_plan(spec.get('regressions'),changed,jobs)
+    peer = quality_requirements(spec,jobs,card,meta_of(card)['owner'])
+    for label,job in controls.items():
+        rule = job['control']
+        if git_blob(root,tip,rule['path']).count(rule['old'].encode())!=1:
+            raise CardError(f'quality: {label}: ожидается одно вхождение old')
+    for label,job in controls.items():
+        jobs[label.removesuffix('-control')]['reject_line'] = job['control']['failure']
+    jobs.update(controls)
+    return dict(base=spec['base'],changed=changed,peer=peer,algorithm=spec['algorithm'],policy=digest(raw))
+
+
+def approval(inputs,marker,data):
+    quality = inputs['quality']
+    content = dict(decision='approve',task=inputs['id'],base=quality['base'],head=inputs['head'],
+                   run=marker,reviewer=quality['peer']['reviewer'],report_sha256=digest(data))
+    return (json.dumps(content,sort_keys=True)+'\n').encode()
+
+
+def verify_peer(folder,inputs,marker,data):
+    quality = inputs.get('quality')
+    if not quality or not quality['peer']:
+        return ''
+    peer = quality['peer']
+    message = approval(inputs,marker,data)
+    path = folder/'approval.json'
+    sig = folder/'approval.json.sig'
+    guard(path);guard(sig)
+    if (not path.is_file() or path.read_bytes()!=message or not sig.is_file() or sig.stat().st_size>8192):
+        raise CardError('quality: нужна подпись reviewer на approval.json текущей попытки')
+    signature = sig.read_bytes()
+    with tempfile.TemporaryDirectory() as tmp:
+        allowed = Path(tmp)/'allowed'
+        signed = Path(tmp)/'signature'
+        allowed.write_text(peer['reviewer']+' '+peer['public_key']+'\n',encoding='ascii')
+        signed.write_bytes(signature)
+        result = subprocess.run(['/usr/bin/ssh-keygen','-Y','verify','-f',str(allowed),'-I',peer['reviewer'],
+                                 '-n','taskflow-review-v1','-s',str(signed)],env={'PATH':os.defpath},
+                                cwd=tmp,input=message,capture_output=True,timeout=10)
+        if result.returncode:
+            raise CardError('quality: подпись reviewer не подтверждена')
+    return ':'+peer['reviewer']+':'+digest(signature)
+
+
+def check_inputs(root,card):
+    cid = cid_of(card)
+    branch = checked(root,'branch','--show-current')
+    if (meta_of(card).get('format')!='1' or status_of(card)!='в работе' or
+            not branch or branch!=meta_of(card).get('branch') or needs_scope(card)):
+        raise CardError('check: нужна взятая задача format: 1 с files в её ветке')
+    rules = check_dir(root)/'taskflow-checks.toml'
+    guard(rules)
+    if not rules.is_file() or rules.stat().st_mode & 0o022 or rules.stat().st_uid != os.getuid():
+        raise CardError('check: нужен личный taskflow-checks.toml без прав записи группы и остальных')
+    if checked(root,'for-each-ref','--format=%(refname)','refs/replace') or os.getenv('GIT_REPLACE_REF_BASE'):
+        raise CardError('check: Git replace несовместим с проверкой исходного коммита')
+    raw = rules.read_bytes()
+    labels = [line.split()[0] for _,line in checklist(card_secs(card,'Самопроверки'))]
+    jobs = check_plan(tomllib.loads(raw.decode('utf-8-sig')),cid,labels)
+    bind_programs(root,jobs)
+    if checked(root,'rev-parse','--show-toplevel') != str(root):
+        raise CardError('check: запустите в корне проекта')
+    visible_index(root,['.'])
+    path = rel(card['path'],root)
+    tip = checked(root,'rev-parse','--verify','HEAD')
+    if (checked(root,'status','--porcelain','--untracked-files=all','--ignore-submodules=none',
+                '--','.',':(exclude,top,literal)'+path) or checked(root,'diff','--cached','--name-only',tip)):
+        raise CardError('check: зафиксируйте изменения, оставьте только отчёт в карточке')
+    # Preserve the last newline; history appended by reopen can end in blank lines.
+    blob = subprocess.run(['git','--no-replace-objects','cat-file','blob',tip+':'+path],
+                          cwd=root,capture_output=True)
+    if blob.returncode:
+        raise CardError('check: карточка не найдена в HEAD')
+    original = read_card(card['path'],blob.stdout)
+    if 'error' in original or check_contract(original)!=check_contract(card):
+        raise CardError('check: сначала зафиксируйте условия карточки')
+    quality = quality_inputs(root,card,tip,jobs)
+    return dict(id=cid,head=tip,branch=branch,contract=check_contract(card),rules=digest(raw),quality=quality,
+                tool=digest(Path(__file__).read_bytes()),jobs=jobs,revision=revision(root,card))
+
+
+def check_export(root,tip,dest):
+    # Materialize exact blobs, without checkout hooks, filters or export-ignore.
+    entries = checked(root,'--no-replace-objects','ls-tree','-rz',tip)
+    with subprocess.Popen(['git','--no-replace-objects','cat-file','--batch'],cwd=root,
+                          stdin=subprocess.PIPE,stdout=subprocess.PIPE) as gitproc:
+        for row in entries.split('\0'):
+            if not row:
+                continue
+            info,_,name = row.partition('\t')
+            mode,kind,oid = info.split()
+            if (kind!='blob' or mode not in ('100644','100755') or Path(name).is_absolute()
+                    or any(p in ('','..','.') or p.lower()=='.git' for p in name.split('/'))):
+                raise CardError('check: требуется обычный файл в экспорте: '+name)
+            gitproc.stdin.write(oid.encode()+b'\n')
+            gitproc.stdin.flush()
+            header = gitproc.stdout.readline().split()
+            if len(header)!=3 or header[:2]!=[oid.encode(),b'blob']:
+                raise CardError('check: не удалось прочитать Git blob')
+            file = dest/name
+            file.parent.mkdir(parents=True,exist_ok=True)
+            remaining = int(header[2])
+            with file.open('xb') as f:
+                while remaining:
+                    block = gitproc.stdout.read(min(remaining,65536))
+                    if not block:
+                        raise CardError('check: оборван экспорт')
+                    f.write(block)
+                    remaining -= len(block)
+            if gitproc.stdout.read(1)!=b'\n':
+                raise CardError('check: неверная длина файла')
+            file.chmod(int(mode[-3:],8))
+        gitproc.stdin.close()
+        if gitproc.wait(timeout=10):
+            raise CardError('check: ошибка экспорта')
+
+
+def job_failure(job,output,code):
+    lines = output.splitlines()
+    if 'control' in job:
+        rule = job['control']
+        if (code!=rule['exit'] or lines.count(rule['failure'].encode())!=1
+                or job['expect'].encode() in lines):
+            return 'control'
+        return ''
+    if code:
+        return 'exit'
+    if 'reject_line' in job and job['reject_line'].encode() in lines:
+        return 'ambiguous'
+    if job['expect'].encode() not in lines:
+        return 'expect'
+    return ''
+
+
+def run_job(root,tip,job,*,budget=None):
+    with tempfile.TemporaryDirectory(prefix='taskflow-check-') as tmp:
+        work = Path(tmp)/'src'
+        home = Path(tmp)/'home'
+        work.mkdir(); home.mkdir()
+        check_export(root,tip,work)
+        if 'control' in job:
+            rule = job['control']
+            target = work/rule['path']
+            before = target.read_bytes()
+            if before.count(rule['old'].encode())!=1:
+                raise CardError('quality: контроль не применим')
+            target.write_bytes(before.replace(rule['old'].encode(),rule['new'].encode(),1))
+        env = dict(PATH=os.defpath,HOME=str(home),TMPDIR=tmp,GIT_CONFIG_NOSYSTEM='1',
+                   GIT_CONFIG_GLOBAL=os.devnull,GIT_TERMINAL_PROMPT='0',GIT_ALLOW_PROTOCOL='')
+        if budget:
+            job = dict(job,timeout=min(job['timeout'],budget()))
+        start = time.monotonic()
+        output = bytearray()
+        reason = ''
+        with subprocess.Popen(job['argv'],cwd=work,env=env,stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout,selectors.EVENT_READ)
+                    while True:
+                        left = job['timeout'] - (time.monotonic()-start)
+                        if left<=0 or not selector.select(left):
+                            reason = 'timeout'
+                            break
+                        chunk = os.read(proc.stdout.fileno(),65536)
+                        if not chunk:
+                            proc.wait(timeout=max(0,job['timeout']-(time.monotonic()-start)))
+                            break
+                        output.extend(chunk)
+                        if len(output)>CHECK_LIMIT:
+                            reason = 'output-limit'
+                            break
+            except subprocess.TimeoutExpired:
+                reason = 'timeout'
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid,signal.SIGKILL)
+                proc.wait()
+        elapsed = time.monotonic()-start
+        if not reason and elapsed>=job['timeout']:
+            reason = 'timeout'
+        if not reason:
+            reason = job_failure(job,output,proc.returncode)
+        return bytes(output[:CHECK_LIMIT]),proc.returncode,reason,round(elapsed,4)
+
+
+def proof_store(root,cid):
+    path = check_dir(root)/'taskflow-runs'
+    guard(path); guard(path/cid)
+    return path/cid
+
+
+def proof_key(root,cid):
+    path = check_dir(root)/('taskflow-proof-'+cid+'.key')
+    guard(path)
+    if path.exists() and (not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_uid!=os.getuid()):
+        raise CardError('check: небезопасный файл ключа')
+    return path
+
+
+def proof_mac(root,cid,data):
+    path = proof_key(root,cid)
+    if not path.is_file():
+        raise CardError('check: нет личного ключа журнала')
+    key = path.read_bytes()
+    if len(key)!=32:
+        raise CardError('check: повреждён ключ журнала')
+    return hmac.digest(key,data,'sha256').hex()
+
+
+def begin_attempt(root,cid,store,pending):
+    store.mkdir(mode=0o700,parents=True,exist_ok=True)
+    latest = store/'latest'
+    guard(latest)
+    # Rotate first. An interruption between writes must not revive the old receipt.
+    key = proof_key(root,cid)
+    atomic(key,os.urandom(32),key.read_bytes() if key.exists() else None,mode=0o600)
+    atomic(latest,pending,latest.read_bytes() if latest.exists() else None,mode=0o600)
+
+
+def cmd_check(root,cid,*,cycle=None,planned=None):
+    if not ID_RE.fullmatch(cid):
+        raise CardError('check: неверный ID')
+    store = proof_store(root,cid)
+    latest = store/'latest'
+    marker = cycle.run['current']['marker'] if cycle else uuid.uuid4().hex
+    pending = ('pending '+marker).encode()
+    retry = store.exists()
+    if retry:
+        begin_attempt(root,cid,store,pending)
+    cards = load_cards(root)
+    errors = validate_all(cards)
+    if errors:
+        return report(errors)
+    if cid not in cards:
+        raise CardError('check: неизвестная карточка')
+    card = cards[cid]
+    inputs = check_inputs(root,card)
+    if cycle and inputs!=planned:
+        raise CardError('cycle: изменились входы запуска')
+    if not retry:
+        # An invalid first probe must not opt an old queue into mandatory checks.
+        begin_attempt(root,cid,store,pending)
+    attempt = store/marker
+    attempt.mkdir(mode=0o700)
+    print(f'check: {cid} {inputs["head"]} → {attempt}',flush=True)
+    results = {}
+    for label,job in inputs['jobs'].items():
+        try:
+            if cycle:
+                cycle.budget()
+                output,code,error,elapsed = run_job(root,inputs['head'],job,budget=cycle.budget)
+            else:
+                output,code,error,elapsed = run_job(root,inputs['head'],job)
+        except OSError as exc:
+            output,code,error,elapsed = f'launch error: {exc.errno}'.encode(),None,'launch',0.0
+        atomic(attempt/(label+'.log'),output,mode=0o600)
+        results[label] = dict(exit=code,error=error,seconds=elapsed,sha256=digest(output))
+        print(f'{label}: {job["name"]} exit={code} {elapsed}s {error or "OK"}',flush=True)
+    record = dict(run=marker,inputs=inputs,results=results,utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    data = json.dumps(record,sort_keys=True,ensure_ascii=False).encode()
+    atomic(attempt/'report.json',data,mode=0o600)
+    if any(entry['error'] for entry in results.values()):
+        raise CardError('check: не все проверки успешны')
+    if card['path'].read_bytes()!=card['raw'] or inputs!=check_inputs(root,card):
+        raise CardError('check: вход изменён во время проверки')
+    receipt = (marker+' '+proof_mac(root,cid,data)).encode()
+    if inputs['quality'] and inputs['quality']['peer']:
+        atomic(attempt/'approval.json',approval(inputs,marker,data),mode=0o600)
+        print('quality: требуется независимая подпись reviewer на approval.json')
+    if cycle:
+        cycle.budget()
+    atomic(latest,receipt,pending)
+    print('check: результат записан; сверьте журнал и AC, оформите доказательства самостоятельно')
+    return 0
+
+
+def checked_run(root,card,*,peer=True):
+    store = proof_store(root,cid_of(card))
+    latest = store/'latest'
+    guard(latest)
+    receipt = latest.read_bytes() if latest.is_file() else b''
+    if not re.fullmatch(rb'[0-9a-f]{32} [0-9a-f]{64}',receipt):
+        raise CardError('check: нет завершённого успешного запуска')
+    marker,mac = receipt.decode().split()
+    folder = store/marker
+    report_path = folder/'report.json'
+    guard(folder); guard(report_path)
+    data = report_path.read_bytes()
+    if not hmac.compare_digest(mac,proof_mac(root,cid_of(card),data)):
+        raise CardError('check: изменён отчёт')
+    record = json.loads(data)
+    inputs = check_inputs(root,card)
+    if (record['run']!=marker or inputs!=record['inputs'] or
+            set(record['results'])!=set(inputs['jobs'])):
+        raise CardError('check: запуск устарел, повторите проверки')
+    for label,job in inputs['jobs'].items():
+        path = folder/(label+'.log')
+        guard(path)
+        entry = record['results'][label]
+        if not path.is_file() or path.stat().st_size>CHECK_LIMIT:
+            raise CardError(f'check: {label}: нет корректного журнала')
+        output = path.read_bytes()
+        if entry['error'] or digest(output)!=entry['sha256'] or job_failure(job,output,entry['exit']):
+            raise CardError(f'check: {label}: изменён журнал или нет успеха')
+    return marker+':'+digest(data)+(verify_peer(folder,inputs,marker,data) if peer else '')
+
+
+def review_contract(root, card, base):
+    if meta_of(card).get('format')!='1':
+        return
+    expected = {line.split()[0] for _,line in checklist(card_secs(card,'Самопроверки'))}
+    evidence = card_secs(card,'Доказательства')
+    found = set()
+    for key,detail in re.findall(r'^[ \t]*(?:- )?(ST[0-9]+):[ \t]*(.*)$',evidence,re.M):
+        if key in found or key not in expected or not has_text(detail):
+            raise CardError(f'{key}: проверьте доказательство и номер самопроверки')
+        found.add(key)
+    if expected-found:
+        raise CardError('нужны отдельные доказательства: '+', '.join(sorted(expected-found)))
+    targets = {norm_path(p) for p in files_of(card)}
+    deleted = {norm_path(p) for p in str_list(meta_of(card).get('deleted',[]))}
+    if not deleted <= targets:
+        raise CardError('deleted: перечислите удаляемые пути в files')
+    entries = set(checked(root,'ls-tree','-r','--name-only','-z','HEAD').split('\0'))
+    for target in sorted(targets):
+        present = any(p==target or p.startswith(target+'/') for p in entries)
+        if target in deleted:
+            if present or not git(root,'rev-parse','--verify','refs/heads/'+base+':'+target):
+                raise CardError(f'{target}: удаление не подтверждено относительно базы')
+        elif not present:
+            raise CardError(f'{target}: нет результата в HEAD; для удаления укажите deleted')
+
+
 def revision(root, card, ref='HEAD'):
     if git(root, 'rev-parse', '--git-dir') is None:
         raise CardError('для приёмки нужен Git')
@@ -1015,6 +2218,8 @@ def revision(root, card, ref='HEAD'):
         raise CardError('карточки и доска — служебные пути, не указывайте их в files')
     paths = [':(top,literal)' + p for p in targets] or ['.']
     paths.extend(':(exclude,top,literal)' + str(p) for p in (README, CARDS))
+    if ref == 'HEAD':
+        visible_index(root,paths)
     if ref == 'HEAD' and git(root, 'status', '--porcelain', '--untracked-files=all', '--', *paths) != '':
         raise CardError('сначала закоммитьте проверяемые изменения')
     # ls-tree does not support exclude pathspecs; scope the raw Git entries here.
@@ -1045,7 +2250,7 @@ def reset_checks(text, card):
     fields = ('Критерии приёмки', 'Самопроверки', 'Проверки оператором', 'Доказательства')
     record = [f'{today()} · {status_of(card)}']
     m = meta_of(card)
-    record += [f'{k}: {m[k]}' for k in ('owner','branch','pr','revision','accepted_by','closed') if filled(m.get(k))]
+    record += [f'{k}: {m[k]}' for k in ('owner','branch','pr','revision','checked_run','accepted_by','closed','autonomy') if filled(m.get(k))]
     for name in fields:
         record.extend([name, card_secs(card, name)])
         text = replace_section(text, name, clear if name != 'Доказательства' else lambda _: '\n—\n\n')
@@ -1091,10 +2296,10 @@ def integrated(root, card, base):
         raise CardError('основная ветка или локальная версия отличается от проверенной')
 
 
-def cmd_transition(root, args):
+def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=None, cycle=None):
     """Проверить переход в памяти до публикации и атомарной замены карточки."""
     cmd, cid = args.cmd, args.id
-    cards = load_cards(root)
+    cards = load_cards(root) if selected is None else selected
     if cid not in cards:
         sys.exit("taskflow: нет карточки `%s`" % cid)
     card = cards[cid]
@@ -1111,7 +2316,14 @@ def cmd_transition(root, args):
         sys.exit("taskflow: `%s` — только из %s, а `%s` сейчас `%s`"
                  % (cmd, ", ".join("`%s`" % s for s in frm), cid, status))
     changes, note, existing = {"status": to}, None, []
+    if ('autonomy' in meta_of(card) and (cmd in ('take','release','cancel') or
+                                        (cmd=='reopen' and status=='закрыта'))):
+        changes['autonomy']='—'
     shared = cards.policy.get('parallel_tasks',False)
+    if cmd in ('review','accept','close'):
+        visible_index(root,[str(CARDS),str(CONFIG)])
+    if cmd in ('take','review') and needs_scope(card):
+        raise CardError('уточните files до начала работы')
     if cmd in ('review','accept') and git(root,'branch','--show-current') != meta_of(card).get('branch'):
         raise CardError('переключитесь на ветку задачи')
     if cmd in ('take','review','accept','close') and git(root,'rev-parse','--git-dir') is not None:
@@ -1140,14 +2352,19 @@ def cmd_transition(root, args):
         base = cards.policy.get('base_branch') or base_branch(root)
         if not branch or branch == base or branch in BASE_BRANCHES or "refs/heads/" + branch == LEDGER:
             sys.exit("taskflow: сначала создайте ветку `feat/%s-<slug>` (или укажите `--branch`), затем `take`" % cid)
+        visible_index(root,[str(CARDS),str(CONFIG)])
         pending = missing_in_base(root,cards,card)
         if pending:
             raise CardError('; '.join(pending))
         if any(b != branch for b in existing) and not shared:
             raise CardError('есть другая ветка задачи: проверьте занятость до take')
         changes.update(owner=owner, branch=branch)
+        if getattr(args,'autonomy',None):
+            changes['autonomy'] = args.autonomy
         if shared:
             live = Ledger(root,cards)
+            if snapshot is not None and (live.tip, live.parent) != (snapshot.tip, snapshot.parent):
+                raise CardError('задача могла быть занята: база или состав брони изменились')
             # Reuse requires matching local intent, identity and scope in reserve.
             prior = live.claim(cid)
             changes['cycle'] = prior['cycle'] if prior else uuid.uuid4().hex
@@ -1157,7 +2374,11 @@ def cmd_transition(root, args):
         changes['pr'] = args.pr
         if any(ok for ok,_ in checklist(card_secs(card,'Проверки оператором'))):
             raise CardError('до review снимите прежние отметки MT')
+        review_contract(root,card,cards.policy.get('base_branch') or base_branch(root))
         changes.update(revision=revision(root, card), accepted_by='—')
+        if (strict_review(root,cards) or strict_review(root,cards,'require_quality')
+                or quality_file(root).exists() or proof_store(root,cid).exists()):
+            changes['checked_run'] = checked_run(root,card)
     elif cmd == "close":
         integrated(root, card, cards.policy.get('base_branch') or base_branch(root))
         changes['closed'] = today()
@@ -1185,6 +2406,8 @@ def cmd_transition(root, args):
         if cmd in ('reopen','release'):
             old = reset_checks(old, card)
             changes.update(seal='—', revision='—', accepted_by='—')
+            if 'checked_run' in meta_of(card):
+                changes['checked_run'] = '—'
         elif cmd == 'accept':
             old = accept(root, card, old, args, changes)
         to = changes['status']
@@ -1201,14 +2424,27 @@ def cmd_transition(root, args):
     if errs:
         print("taskflow: `%s` не выполнен — карточка не проходит проверку для `%s`:" % (cmd, to))
         return report(errs)
+    if cmd=='ready' and needs_scope(card):
+        raise CardError('уточните files до начала работы')
     if shared and cmd == 'take':
         intent = reserve(live, cards, cid, card)
         try:
+            if verify_start:
+                verify_start(intent)
             atomic(path, raw, before)
         except (OSError,CardError) as e:
-            raise CardError(f'бронь записана, карточка нет: {e}; сверьте blocked и повторите take') from e
+            raise CardError(f'бронь записана; проверьте карточку, show и blocked: {e}; повторите take только для невзятой задачи') from e
         intent.unlink()
     else:
+        if verify_start:
+            verify_start()
+        if cmd=='review' and 'checked_run' in changes:
+            if checked_run(root,card)!=changes['checked_run'] or revision(root,card)!=changes['revision']:
+                raise CardError('check: вход изменён до записи review')
+        if cycle:
+            if changes.get('checked_run')!=cycle.run['current']['receipt']:
+                raise CardError('cycle: изменилась квитанция review')
+            cycle.budget()
         atomic(path, raw, before)
     extra = ", ".join("%s %s" % (k, changes[k]) for k in ("owner", "branch", "pr", "closed") if k in changes)
     print("taskflow: %s → `%s`%s" % (cid, to, "  (%s)" % extra if extra else ""))
@@ -1462,6 +2698,14 @@ class Ledger:
                 raise CardError('обновите освобождённую карточку из origin')
         elif not self.matches(card):
             raise CardError('сначала сверьте статус с основной веткой origin')
+        # Release already proved both ownership and the completed cycle.
+        # Clean a matching pending receipt before dropping the remote claim:
+        # a failure here leaves a verifiable, retryable release.
+        intent = self.intent_path(cid)
+        if intent.exists():
+            if not self.pending(cid,lock):
+                raise CardError('не совпадает прерванный цикл; проверьте blocked')
+            intent.unlink()
         del self.claims[cid]
         self.publish()
         self.recovery_path(cid).unlink(missing_ok=True)
@@ -1499,6 +2743,8 @@ default_priority = "P2"
 
 [workflow]
 require_pr = true
+# require_checks = true  # только после настройки личного списка команд
+# require_quality = true  # A3: согласованная база, регрессии, контрольные ошибки
 
 [execution]
 parallel_tasks = false  # true: отдельная ветка брони в origin
@@ -1520,6 +2766,8 @@ def policy(root):
 def parse_policy(root, text):
     rules = tomllib.loads(text.removeprefix('\ufeff'))
     supported = tomllib.loads(DEFAULT_CONFIG)
+    supported['workflow']['require_checks'] = False
+    supported['workflow']['require_quality'] = False
     supported['project']['base_branch'] = ''
     flat = {}
     for group, values in rules.items():
@@ -1549,6 +2797,17 @@ def policy_conflict(root, cards):
 
 def missing_in_base(root,cards,card):
     result = []
+    base_ref = 'refs/heads/' + (cards.policy.get('base_branch') or base_branch(root))
+    # The local branch may predate a new prerequisite, including a first one.
+    if git(root,'rev-parse','--verify','-q',base_ref):
+        if git(root,'merge-base','--is-ancestor',base_ref,'HEAD') is None:
+            result.append(f'обновите ветку от базы {base_ref}')
+        contents = git(root,'show',base_ref+':'+rel(card['path'],root))
+        if contents is not None:
+            original = read_card(card['path'],contents.encode())
+            if ('error' in original or deps_of(original)!=deps_of(card) or
+                    status_of(original) not in FREE or files_of(original)!=files_of(card)):
+                result.append(f'условия задачи отличаются от базы {base_ref}')
     for dep in deps_of(card):
         required = cards.get(dep)
         if not required or status_of(required) != 'закрыта' or git(root,'rev-parse','--git-dir') is None:
@@ -1566,6 +2825,7 @@ def missing_in_base(root,cards,card):
 
 
 def availability(root,cards):
+    current = None
     if cards.policy.get('parallel_tasks'):
         current = Ledger(root,cards)
         for cid,card in cards.items():
@@ -1582,6 +2842,7 @@ def availability(root,cards):
             if conflict:
                 reasons.append(conflict)
             reasons.extend(missing_in_base(root,cards,card))
+    return current
 
 
 def inspect_queue(root,args):
@@ -1727,6 +2988,10 @@ def cmd_init(root, vendor=False, hooks=False, dry=False):
     return 0
 
 
+def valid_key(key):
+    return isinstance(key,str) and bool(re.fullmatch(r'[\w][\w.:/@+-]{0,199}',key))
+
+
 def cmd_new(root, args):
     cards = load_cards(root)
     prefix = (args.prefix or cards.policy.get('prefix','T')).upper()
@@ -1746,6 +3011,21 @@ def cmd_new(root, args):
                  % ", ".join("`%s`" % d for d in unknown))
     if any(invalid_path(p) for p in files):
         sys.exit("taskflow: `--files` — точные пути без глобов (каталог целиком — `src/`)")
+    if args.key is not None:
+        if not valid_key(args.key):
+            raise CardError('неверный --key')
+        errors = validate_all(cards)
+        if errors:
+            return report(errors)
+        for old_id,old in cards.items():
+            meta = meta_of(old)
+            if meta.get('result_key') != args.key:
+                continue
+            if (old_id.split('-')[0]!=prefix or meta['title']!=title or meta['type']!=args.type
+                    or meta['priority']!=args.priority or deps_of(old)!=deps or files_of(old)!=files):
+                raise CardError(f'конфликт --key: сверьте {old_id}, новая карточка не создана')
+            print(f'taskflow: уже существует {old_id} ({status_of(old)})')
+            return int(args.strict and status_of(old) in DRAFT)
     nums = [int(m.group(1)) for cid in cards for m in [re.fullmatch(re.escape(prefix) + r"-(\d+)", str(cid))] if m]
     cid = "%s-%02d" % (prefix, max(nums, default=0) + 1)
     if cid in cards or not ID_RE.match(cid):
@@ -1761,11 +3041,17 @@ def cmd_new(root, args):
     if not text.lstrip("\ufeff").startswith("---"):
         sys.exit("taskflow: шаблон %s не даёт frontmatter (`---` … `---`) — исправьте его" % TEMPLATE)
     text = set_fields(text, {'status':'черновик'})
+    if args.key is not None:
+        text = set_fields(text, {'result_key':args.key})
     if not re.search(r'^format:', text.partition('\n---\n')[0], re.M):
         text = text.replace('---\n', '---\nformat: 1\n', 1)
     candidate = read_card(path, text.encode())
     if cid_of(candidate) != cid or 'error' in candidate:
         raise CardError('неверный шаблон: ID или структура')
+    if meta_of(candidate).get('result_key') != args.key:
+        raise CardError('шаблон изменил result_key')
+    if deps_of(candidate) != deps:
+        raise CardError('шаблон изменил depends_on')
     if files_of(candidate) != files:
         raise CardError('шаблон изменил список files')
     cards[cid] = candidate

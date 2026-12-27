@@ -144,6 +144,8 @@ class Stable(unittest.TestCase):
             self.p.write_text(bad)
             self.cli('ready',A,ok=False)
         self.p.write_text(full)
+        self.assertIn('files',self.cli('ready',A,ok=False))
+        self.p.write_text(full.replace('files: []','files: [report.txt]'))
         self.cli('ready',A)
         self.assertIn('status: готова',self.p.read_text())
 
@@ -194,7 +196,7 @@ class Stable(unittest.TestCase):
         (self.r/'report.txt').write_text('ok')
         self.commit()
         self.p.write_text(self.p.read_text().replace('[ ] AC1','[x] AC1').replace('[ ] ST1','[x] ST1')
-                          .replace('## Доказательства','## Доказательства\n\ntest: ok'))
+                          .replace('## Доказательства','## Доказательства\n\nST1: test: ok'))
         self.cli('review',A,'--pr',PR)
 
     def test_accept_and_integrate(self):
