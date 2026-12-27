@@ -21,7 +21,9 @@ class Stable(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='two agents ')
         self.addCleanup(tmp.cleanup)
-        self.r = Path(tmp.name)
+        # Match the CLI's canonical root when TMPDIR goes through a symlink.
+        # Otherwise path-based crash injections can miss the card write.
+        self.r = Path(tmp.name).resolve(strict=True)
         self.git = git_repo(self.r)
         self.p = self.r / tf.CARDS / (A + '.md')
 
