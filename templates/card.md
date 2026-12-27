@@ -16,70 +16,93 @@ closed: —
 
 # {{id}} · {{title}}
 
+Template: **English** | [Русский](https://github.com/Muryginds/task-backlog/blob/main/templates/card.ru.md)
+
+<details>
+<summary>Card fields in English</summary>
+
+The CLI reads the Russian headings and status values literally. Keep them unchanged and write your answers in any language. New cards start as `черновик` (draft).
+
+| Field | What to write |
+| --- | --- |
+| Цель · Goal | What should change and why? |
+| Контекст · Context | What exists already? Which decisions matter? |
+| Границы · Scope | What can change, and what must stay untouched? |
+| Критерии приёмки · Acceptance criteria | How will someone know the result is correct? |
+| Самопроверки · Self-checks | How will you test each criterion? |
+| Проверки оператором · Manual checks | What does the owner need to verify? |
+| План · Plan | What are the steps? |
+| Риски и откат · Risks and rollback | What could go wrong, and how can you recover? |
+| Следующий шаг · Next step | Who should do what next? |
+| Доказательства · Evidence | What actually ran, and where are the results? |
+| Заметки · Notes | Which questions or decisions are still relevant? |
+
+</details>
+
 ## Цель
 
-<!-- Одно наблюдаемое изменение — для пользователя, игрока или проекта — и зачем. Не помещается в один PR — разбить на карточки с зависимостями. -->
+<!-- Goal: describe one observable change for the user, player, or project and why it matters. If it won't fit in one PR, split it into cards with dependencies. -->
 
 —
 
 ## Контекст
 
-<!-- Что уже есть, ограничения, ссылки на код и документы, решения владельца. -->
+<!-- Context: existing behavior, constraints, links to code and documents, and the owner's decisions. -->
 
 —
 
 ## Границы
 
-<!-- Входит, не входит, что нельзя менять. Пути в files — относительно корня. -->
+<!-- Scope: what's included, excluded, or off limits. Paths in files are relative to the repository root. -->
 
 —
 
 ## Критерии приёмки
 
-<!-- Проверяемо извне: наблюдатель отвечает «да» или «нет». По условию задачи, не по будущей реализации. `[x]` — только после самопроверки. -->
+<!-- Acceptance criteria: each must allow an outside observer to answer yes or no. Derive criteria from the requirement, not the planned implementation. Mark [x] only after verification. -->
 
 - [ ] AC1 —
 - [ ] AC2 —
 
 ## Самопроверки
 
-<!-- Формат: ST1 — [AC1, AC2] команда → ожидаемый вывод (exit code, строка, число). Код — TDD (RED → GREEN); для каждого алгоритма укажи свойство и границы. Проверь наличие invariant-check: если установлен, примени дополнительно к штатным тестам; иначе проверь средствами проекта. В доказательствах укажи метод, версию, охват и результат. Не прошло — не отмечается. -->
+<!-- Self-checks: ST1 — [AC1, AC2] command → expected output (exit code, string, number). Use TDD for code (RED → GREEN). State the property and boundaries for each algorithm. Check for invariant-check. If installed, use it alongside regular tests; otherwise use project tools. Record the method, version, coverage, and outcome in the evidence. Never check off a failing test. -->
 
 - [ ] ST1 —
 - [ ] ST2 —
 
 ## Проверки оператором
 
-<!-- Формат: MT1 — [AC1] действие → наблюдаемый результат. Только то, чего исполнитель проверить не может: живая приёмка, установка, устройство, вид в игре, публикация. Не нужны — единственная строка `- Не требуются: <причина>`. После явного подтверждения каждого пункта — команда accept с номером и именем оператора. -->
+<!-- Manual checks: MT1 — [AC1] action → observable outcome. Only checks the implementer cannot do: live acceptance, installation, device, in-game appearance, publication. If none are needed, use only `- Не требуются: reason` with a real reason. After explicit confirmation of each item, run accept with its number and the operator's name. -->
 
 - [ ] MT1 —
 
 ## План
 
-<!-- Шаги; для кода — TDD. -->
+<!-- Plan: list the steps. Use TDD for code. -->
 
 1.
 
 ## Риски и откат
 
-<!-- Для рискованных изменений: что может сломаться, как отменить и проверить откат. -->
+<!-- Risks and rollback: for risky changes, explain what could break, how to roll back, and how to verify recovery. -->
 
 —
 
 ## Следующий шаг
 
-<!-- Конкретная команда или вопрос, кто выполняет, чего ждём. Обновить до review. -->
+<!-- Next step: a specific command or question, who acts, and what is pending. Update before review. -->
 
 —
 
 ## Доказательства
 
-<!-- Для каждой ST отдельная строка `ST1: команда, версия, выход, факт, журнал`. Не вставлять фиктивные результаты. -->
+<!-- Evidence: one line per ST, `ST1: command, version, exit code, observation, log`. Never invent results. -->
 
 —
 
 ## Заметки
 
-<!-- Открытые вопросы, решения по ходу; причину `отменена` пишут командой `cancel`. -->
+<!-- Notes: open questions and decisions. Use cancel to record why a task was cancelled (отменена). -->
 
 —

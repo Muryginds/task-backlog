@@ -306,7 +306,13 @@ class Cards(unittest.TestCase):
         code, out = run(self.root, "new", "--title", "Проверка")
         self.assertEqual(code, 0, out)
         text = (self.root / taskflow.CARDS / "T-01.md").read_text(encoding="utf-8")
-        self.assertIn("<!-- Одно наблюдаемое изменение", text)
+        self.assertIn("<!-- Goal: describe one observable change", text)
+        self.assertIn("/templates/card.ru.md)", text)
+        ru = (taskflow.TEMPLATES / "card.ru.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- Одно наблюдаемое изменение", ru)
+        self.assertIn("/templates/card.md)", ru)
+        self.assertEqual([s for s in text.splitlines() if s.startswith("## ")],
+                         [s for s in ru.splitlines() if s.startswith("## ")])
         self.assertEqual(taskflow.first_line(text.split("## Заметки")[1]), "—", "подсказка не должна считаться заметкой")
 
     def test_id_must_match_filename_and_be_well_formed(self):
@@ -619,7 +625,11 @@ class InitNew(unittest.TestCase):
         self.assertTrue((self.root / taskflow.TEMPLATE).is_file())
         text = (self.root / taskflow.README).read_text(encoding="utf-8")
         self.assertIn(taskflow.BOARD_START, text)
-        self.assertIn("## Жизненный цикл", text)
+        self.assertIn("## Task lifecycle", text)
+        self.assertIn("/templates/README-header.ru.md)", text)
+        ru = (taskflow.TEMPLATES / "README-header.ru.md").read_text(encoding="utf-8")
+        self.assertIn("## Жизненный цикл", ru)
+        self.assertIn("/templates/README-header.md)", ru)
         self.assertIn("## Закрыта", text)
         code, out = run(self.root, "init")
         self.assertEqual((code, out.strip()), (0, "taskflow: docs/backlog/ уже есть"))

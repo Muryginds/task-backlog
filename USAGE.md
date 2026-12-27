@@ -1,12 +1,16 @@
-# Как работать с task-backlog
+# Using task-backlog
 
-Самый короткий запрос исполнителю: **«Посмотри очередь, возьми первую доступную задачу, доведи до приёмки. Покажи, что проверил и что нужно от меня»**. Для продолжения в другом чате укажи репозиторий, ID и ветку. В общий Git попадёт только то, что зафиксировали и отправили.
+**English** | [Русский](USAGE.ru.md)
 
-## 1. Подключить один проект
+**Card format.** The CLI, generated board, and required card headings use Russian. Keep those headings and status values unchanged. You can write task details in English. See the [field guide](templates/card.md).
 
-Установка в Hermes необязательна. Нужны Python 3.11+, Git 2.35+, POSIX (Linux/macOS) и обычная локальная файловая система с `flock`, жёсткими ссылками и атомарным переименованием. Используй доверенную копию комплекта, сохрани `templates/` рядом со `scripts/`.
+A short request is enough: **“Check the backlog, claim the first available task, and get it ready for acceptance. Show me what you checked and what you need from me.”** To continue in another chat, give the repository, task ID, and branch. Only changes you commit and push reach the shared Git repository.
 
-Из корня **целевого проекта**, сначала в чистой рабочей копии:
+## 1. Set up a project
+
+Installing the skill in Hermes is optional. You need Python 3.11+, Git 2.35+, a POSIX system (Linux/macOS), and a standard local filesystem that supports `flock`, hard links, and atomic renames. Use a trusted copy of the kit and keep `templates/` alongside `scripts/`.
+
+Start with a clean working tree and run these commands from the **target project’s root**:
 
 ```sh
 KIT=/path/to/task-backlog
@@ -18,15 +22,15 @@ tf doctor
 tf validate
 ```
 
-Функция `tf` живёт в текущей оболочке. Без `--vendor` запускай `python3 "$KIT/scripts/taskflow.py"` из корня проекта. Параметр `--root /path/to/project` ставь до команды. Для `init` и `upgrade` используй полный комплект. Не включай хуки из непроверенного репозитория.
+The `tf` function lasts for the current shell session. If you omit `--vendor`, run `python3 "$KIT/scripts/taskflow.py"` from the project root instead. Put `--root /path/to/project` before the subcommand. Use the full kit for `init` and `upgrade`. Never enable hooks from an unverified repository.
 
-`init` добавляет недостающие файлы и не обновляет существующие. Зафиксируй каркас с настройками и шаблоном в базовой ветке по правилам проекта **до** создания рабочих веток. При необходимости используй PR. Не используй `git add .`, если рядом есть посторонние правки.
+`init` adds missing files without updating existing ones. Get the initial files, including the configuration and template, committed to the base branch under the project’s rules **before** creating any work branches. Use a PR if needed. Don’t use `git add .` if there are unrelated changes.
 
-**Необязательные хуки.** Отдельно согласуй `init --vendor --hooks` из комплекта. Он создаёт `.githooks/pre-commit` и `.githooks/pre-merge-commit` и назначает локальный `core.hooksPath` (влияет и на другие worktree). Существующий набор хуков не замещается: добавь проверку `python3 -I docs/backlog/taskflow.py validate --index` в обе цепочки вручную. В новом клоне настройку нужно повторить. Хуки проверяют индекс, а не незаписанные правки. Добавь скрипт и шаблон карточек в первый коммит: Git не хранит пустой каталог. Автоматическое слияние при ошибке может оставить незавершённый merge — проверь `git status`, не коммить его вслепую. В CI используй доверенную копию независимо от хука. Откат настройки: если до подключения она отсутствовала и сейчас управляется только taskflow, `git config --local --unset core.hooksPath`; иначе восстанови прежнее значение. Карточки не удаляй.
+**Optional hooks.** Get separate approval before running `init --vendor --hooks` from the kit. It creates `.githooks/pre-commit` and `.githooks/pre-merge-commit` and sets the local `core.hooksPath` (which also affects other working trees). It won’t replace an existing set of hooks. If you already have hooks, add `python3 -I docs/backlog/taskflow.py validate --index` to both hook chains manually. Repeat the setup in each new clone. Hooks check the index, not unstaged changes. Include the script and card template in the first commit: Git doesn’t track empty directories. If an automatic merge fails, it may leave a merge in progress. Check `git status` rather than committing blindly. Use a trusted copy in CI regardless of the hook. To undo the setting, run `git config --local --unset core.hooksPath` only if it was previously unset and taskflow alone manages it now. Otherwise, restore its previous value. Don’t delete the cards.
 
-## 2. Настроить правила
+## 2. Configure the rules
 
-`docs/backlog/config.toml` — только нужные параметры. Неизвестные ключи и неверные типы — ошибка.
+Set only the options you need in `docs/backlog/config.toml`. Unknown keys and incorrect value types cause errors.
 
 ```toml
 [project]
@@ -36,39 +40,39 @@ base_branch = "main"
 
 [workflow]
 require_pr = true
-# require_checks = true  # после настройки личного списка команд
+# require_checks = true  # after configuring your personal command list
 
 [execution]
 parallel_tasks = false
 ```
 
-Укажи свою базу явно, если она не `main`/`master`. `require_pr = false` разрешает `review` без ссылки, но не отменяет приёмку и интеграцию. Если PR обязателен, нужен URL с `http://` или `https://`; CLI не проверяет на сервере ни PR, ни его CI. Приоритет P1 выше P2 и P3. Правила публикации, установка, ручная приёмка и права на слияние остаются за проектом.
+Set the base branch explicitly if it’s neither `main` nor `master`. With `require_pr = false`, you can run `review` without a link, but acceptance and integration are still required. If a PR is mandatory, supply an `http://` or `https://` URL. The CLI doesn’t check the PR or its CI results on the server. P1 takes priority over P2 and P3. The project still governs publishing, installation, manual acceptance, and merge permissions.
 
-## 3. Оформить задачу
+## 3. Define a task
 
 ```sh
-tf new --title 'Экспорт отчёта' --priority P1 --files 'src/export.py,tests/test_export.py'
-tf new --title 'Инструкция по экспорту' --type docs --depends T-01 --files 'docs/export.md'
+tf new --title 'Export a report' --priority P1 --files 'src/export.py,tests/test_export.py'
+tf new --title 'Document report export' --type docs --depends T-01 --files 'docs/export.md'
 tf show T-01
 ```
 
-Здесь и ниже ID для пустой очереди с префиксом `T`. Черновик виден на доске и не мешает остальным. `new --strict` тоже сохраняет черновик, но возвращает 1 как сигнал, что его нужно заполнить. Для вопроса владельцу добавь его в «Заметки» и выполни `tf clarify T-01`.
+The IDs here and below assume an initially empty backlog with the prefix `T`. A draft appears on the board without blocking other tasks. `new --strict` also saves the draft but exits with code 1 to signal that it needs more detail. If you have a question for the owner, add it under `Заметки` (Notes) and run `tf clarify T-01`.
 
-Открой `docs/backlog/cards/T-01.md`. Сохрани заголовки `##`, заполни цель, контекст, ограничения, план, риски и ближайший шаг. Замени пустые пункты в соответствующих разделах. Пример:
+Open `docs/backlog/cards/T-01.md`. Keep the Russian `##` headings and fill in the goal, context, scope and constraints, plan, risks, and next step. Replace the placeholders under `Критерии приёмки` (Acceptance criteria), `Самопроверки` (Self-checks), and `Проверки оператором` (Manual checks). For example:
 
 ```md
 ## Критерии приёмки
-- [ ] AC1 — CSV содержит заголовок и строки выбранного периода
-- [ ] AC2 — без данных остаётся только заголовок
+- [ ] AC1 — The CSV contains a header and rows for the selected period
+- [ ] AC2 — If there is no data, the CSV contains only the header
 
 ## Самопроверки
-- [ ] ST1 — [AC1, AC2] python3 -m unittest tests.test_export → оба примера проходят
+- [ ] ST1 — [AC1, AC2] python3 -m unittest tests.test_export → both cases pass
 
 ## Проверки оператором
-- [ ] MT1 — [AC1] открыть CSV в рабочей таблице → кириллица читается
+- [ ] MT1 — [AC1] Open the CSV in the spreadsheet application you use for work → Cyrillic text displays correctly
 ```
 
-Когда ручных проверок нет, вместо **всего** списка MT укажи `- Не требуются: только тесты формата в CI`. Подсказки в HTML-комментариях игнорируются. Один пункт на строку. Идентификаторы уникальны, действия отделяются от результата стрелкой `→`. У каждого AC должна быть проверка. В `files` указывай файлы или каталоги относительно корня, без `..`, глобов, крайних пробелов и запятых внутри имён. Запятая и пробелы после неё разделяют пути. В `--files` не добавляй квадратные скобки. Кавычки и апострофы внутри аргумента — часть имени: `--files 'docs/Тариф "Про"'`. В карточке это `files: [docs/Тариф "Про"]`. Для старых карточек с кавычками сверь имена с Git и активными бронями до обновления. Утраченные символы автоматически не восстановить. Пустой список при общей брони занимает весь проект. Не объявляй область шире или уже фактической.
+If no manual checks are required, replace the **entire** MT list with `- Не требуются: only format tests in CI`. Keep the Russian prefix `Не требуются:` (Not required) and give the reason after it. The parser ignores hints in HTML comments. Use one item per line and unique IDs. Separate each action from its expected result with `→`. Every acceptance criterion needs a check. In `files`, list files or directories relative to the repository root. Don’t use `..`, globs, leading or trailing spaces, or commas within names. A comma and any spaces after it separate paths. Don’t put square brackets in `--files`. Quotes and apostrophes inside the argument are part of the name: `--files 'docs/Plan "Pro"'`. On the card this becomes `files: [docs/Plan "Pro"]`. For older cards with quotes, check the names against Git and active claims before upgrading. Lost characters can’t be recovered automatically. In shared mode, a claim with an empty list covers the entire project. Declare the actual scope of the work, no more and no less.
 
 ```sh
 tf ready T-01
@@ -77,108 +81,108 @@ tf validate
 git diff --check
 ```
 
-Проверь также новые неотслеживаемые файлы. Включи карточки и доску в основную ветку по правилам проекта. Не создавай ID параллельно в независимых клонах: распределённая бронь относится к уже опубликованным карточкам. Оформляй новые ID последовательно либо разведи префиксы.
+Also inspect new, untracked files. Get the cards and board into the base branch under the project’s rules. Don’t create IDs concurrently in independent clones: shared claims apply to cards that have already been published. Allocate new IDs sequentially or use distinct prefixes.
 
-## 4. Выполнить и передать
+## 4. Do the work and hand it off
 
-Для разрешённой локальной серии с обоими лимитами используй [цикл с восстановлением](references/cycle.md) вместо отдельных команд захвата, проверки и передачи. Сначала `tf cycle resume --help`. `start` начинает серию один раз. После закрытия или обрыва смотри `tf cycle status batch` с исходным ключом. При `decision=resume` проверь разрешения, цель и базу, затем продолжай по `resume_argv`, не через новый `start`. Цикл не работает в фоне, не подписывает проверки и не публикует результат.
+For an approved local batch with both a task limit and a time limit, use a [resumable cycle](references/cycle.md) instead of separate commands to claim, check, and hand off tasks. Run `tf cycle resume --help` first. Use `start` only once to begin the batch. After closing a task or recovering from an interruption, run `tf cycle status batch` with the original key. If `decision=resume`, verify permissions, the goal, and the base branch, then follow `resume_argv` rather than running `start` again. The cycle doesn’t run in the background, sign off on checks, or publish the result.
 
-Если включён `workflow.require_quality` либо в Git-каталоге есть личный `taskflow-quality.toml`, следуй [инструкции A3](references/quality.md). Режим включает A2, проверку diff по согласованной постановке, обязательные регрессии с контрольными ошибками, отдельную сетку для алгоритмов и независимую подпись для P1 и критичных задач.
+If `workflow.require_quality` is enabled or your Git directory contains a personal `taskflow-quality.toml`, follow the [A3 instructions](references/quality.md). This mode includes A2, a check of the diff against the agreed task definition, mandatory regression tests with control failures, a separate test grid for algorithms, and independent sign-off for P1 and critical tasks.
 
 ```sh
 tf resume
 tf blocked
 tf next
 git switch -c feat/T-01-export main
-tf take T-01 --owner 'Исполнитель A'
+tf take T-01 --owner 'Developer A'
 tf handoff T-01
 ```
 
-Пример предполагает актуальную локальную `main`. Не переключай ветку с чужими изменениями. В локальном режиме работай **по одной задаче**: другие ветки не служат общей блокировкой. Если занятость неясна, проверь владельца. `--branch` не подменяет реальную ветку. Для общего режима см. §6.
+This example assumes your local `main` is up to date. Don’t switch branches with someone else’s changes in the working tree. In local mode, work on **one task at a time**: other branches don’t provide a shared lock. If you’re unsure whether a task is taken, check with the owner. `--branch` is no substitute for being on the right branch. For shared mode, see §6.
 
-После `take` выполни `tf board` и зафиксируй взятие вместе с доской. Воспроизведи проблему, проверь граничные случаи, реализуй изменение и запусти проверки. Если настроен `require_checks = true` или в этой копии уже начаты запуски по ID, зафиксируй результат и выполни `tf check T-01` по [инструкции с примером](references/checks.md). Прочитай свежие журналы. Отметь выполненные AC и ST. В «Доказательства» внеси проверяемый факт для каждого ST: команда, версия, ожидаемое и фактическое поведение, ссылка на лог или артефакт. Не пиши секреты. Изменения реализации должны попасть в коммит **до** `review`. Проверь, что diff соответствует `files`. Укажи в «Следующем шаге» конкретное действие.
+After `take`, run `tf board` and commit the claim and board together. Reproduce the problem, check edge cases, implement the change, and run the checks. If `require_checks = true` or checks for this ID have already started in this working tree, commit the result and run `tf check T-01` as described in the [instructions and example](references/checks.md). Read the latest logs. Check off the acceptance criteria you’ve met and the self-checks that passed. Under `Доказательства` (Evidence), record verifiable facts for each ST: the command, version, expected and actual behavior, and a link to the log or artifact. Keep secrets out of the card. Commit the implementation changes **before** `review`. Check the diff against `files`. Specify a concrete action under `Следующий шаг` (Next step).
 
 ```sh
 tf review T-01 --pr https://example.org/team/project/pull/42
 tf pending
 ```
 
-Ссылка — пример, подставь реальную. После `review` не редактируй карточку вручную. Команда связывает условия, доказательства и содержимое Git по заявленным путям (кроме `docs/backlog/cards/` и `docs/backlog/README.md`; не указывай их как результат), а не название сборки. Внешние зависимости, фактическое выполнение тестов и установленную версию проверяй отдельно. При изменении результата — `tf reopen T-01 --reason 'Изменилась сборка'`, повтори проверки. Прежние подтверждения остаются в истории, а не в текущих отметках.
+Replace the example URL with the actual PR link. Don’t edit the card manually after `review`. The command ties the requirements and evidence to the Git contents of the declared paths, not to a build name. It excludes `docs/backlog/cards/` and `docs/backlog/README.md`; don’t list them as deliverables. Check external dependencies, whether the tests actually ran, and the installed version separately. If the result changes, run `tf reopen T-01 --reason 'Build changed'` and repeat the checks. Previous confirmations stay in the history, not in the current checkboxes.
 
-Для передачи другому исполнителю: зафиксируй актуальную карточку и доску. Передай имя ветки и `git rev-parse HEAD`, сообщи, доступен ли этот коммит другим. Новый исполнитель в нужной копии и ветке начинает с `git status -sb`, `tf resume`, `tf handoff T-01`, `tf history T-01`. `resume` показывает активное в текущей копии, не собирает карточки из всех веток. Для переназначения согласуй `release` и повторный `take`, не подменяй `owner` вручную.
+To hand off the task to someone else, commit the up-to-date card and board. Share the branch name and the output of `git rev-parse HEAD`, and say whether others can access that commit. In the correct working tree and branch, the next person starts with `git status -sb`, `tf resume`, `tf handoff T-01`, and `tf history T-01`. `resume` shows active work in the current working tree; it doesn’t gather cards from all branches. To reassign the task, get approval for `release` followed by another `take`. Don’t edit `owner` manually.
 
-### Автоматический старт одной задачи
+### Start one task automatically
 
-Из чистой, актуальной основной ветки доверенного репозитория вместо ручных `git switch` и `take` используй:
+In a trusted repository, start on the up-to-date base branch with a clean working tree. Instead of running `git switch` and `take` manually, use:
 
 ```sh
 tf next
 tf show T-01
-tf take-next --expect T-01 --owner 'Исполнитель A'
+tf take-next --expect T-01 --owner 'Developer A'
 ```
 
-Здесь T-01 — первая доступная в примере. Если первой стала другая, `--expect T-01` остановит команду до переключения. Без `--expect` выбирается первая на момент старта: приоритет, затем дата и ID. Должны быть указаны `files`. Если первое задание неполно, уточни его, не перескакивай на следующее. Для другого соглашения об именах веток используй обычный процесс из §4, а не переименовывай ветку после захвата.
+In this example, T-01 is the first available task. If another task moves ahead of it, `--expect T-01` stops the command before it switches branches. Without `--expect`, the command picks the first available task at startup, ordered by priority, then date, then ID. The card must specify `files`. If the first task is incomplete, clarify it rather than skipping to the next one. If your project uses a different branch naming convention, follow the manual procedure in §4 instead of renaming the branch after claiming the task.
 
-Успех: код 0, `git status -sb` показывает новую `feat/T-01-work` и изменение карточки, `tf show T-01` подтверждает исполнителя. Выполни `tf handoff T-01`, затем действия из §4. Команда не делает коммит кода, не запускает тесты приложения, не подтверждает приёмку и не сливает ветки.
+On success, the exit code is 0, `git status -sb` shows the new branch `feat/T-01-work` and the modified card, and `tf show T-01` confirms the owner. Run `tf handoff T-01`, then continue with the steps in §4. The command doesn’t commit code, run application tests, confirm acceptance, or merge branches.
 
-Локально команда работает без обращения к серверу: сверяет известную `origin/<база>`, если она есть, но не обновляет её. Проверь актуальность отдельно. Содержимое карточек и конфигурации должно побайтно совпадать с HEAD, включая переводы строк. В общем режиме (§6) требуются данные автора Git, разрешение на публикацию брони и явный `--publish`. Используй отдельную рабочую копию на каждого исполнителя. Как и обычное переключение Git, запуск может вызвать локальные хуки проекта.
+In local mode the command doesn’t contact the server. It checks the local `origin/<base>` reference if present but doesn’t update it. Verify separately that it’s current. The cards and configuration must match HEAD byte for byte, including line endings. Shared mode (§6) requires a configured Git author identity, permission to publish the claim, and an explicit `--publish`. Use a separate working tree for each person. As with a regular Git branch switch, the command may trigger local project hooks.
 
-Ненулевой код не означает, что ничего не произошло. После переключения может остаться ветка, после записи в `origin` — бронь. **Не запускай следующий захват.** Сверь `git status -sb`, `tf blocked`, `tf show T-01`, исходную ветку, владельца и цикл. После подтверждённого обрыва восстанавливай именно этот ID через `take` из исходной копии (§6). Не удаляй ветку и не снимай бронь автоматически. Если в `main` карточка ещё свободна, проверь также рабочую ветку.
+A nonzero exit code doesn’t mean nothing happened. A branch may remain after a switch, or a claim may remain after a write to `origin`. **Don’t start another claim.** Check `git status -sb`, `tf blocked`, `tf show T-01`, the original branch, the owner, and the claim cycle. Once you’ve confirmed an interruption, recover that exact ID with `take` from the original working tree (§6). Don’t automatically delete the branch or remove the claim. If the card is still available on `main`, check the work branch too.
 
-Регламент серии описан в [шапке доски](templates/README-header.md). Команда автоматизирует только старт; последующие проверки выполняет исполнитель. Обновление копии CLI не заменяет правила уже созданной доски.
+The [board header](templates/README-header.md) sets out the rules for batches. The command automates only the start of a task. The person doing the work is responsible for the remaining checks. Updating the CLI copy doesn’t replace the rules on an existing board.
 
-## 5. Принять и закрыть
+## 5. Accept and close a task
 
-После явного подтверждения именно MT1 для проверенной версии:
+Once the owner explicitly confirms MT1 for the version that was checked, run:
 
 ```sh
-tf accept T-01 MT1 --by 'Оператор'
+tf accept T-01 MT1 --by 'Operator'
 tf pending
 tf board
 ```
 
-Можно перечислить несколько подтверждённых MT. Без ручных шагов — `tf accept T-01 --by 'Оператор'` после решения владельца. Команда фиксирует ответ, не доказывает личность. Частичный ответ оставляет статус «на проверке». Принятый результат ещё не закрыт.
+You can list several confirmed MT IDs. If there are no manual checks, run `tf accept T-01 --by 'Operator'` after the owner’s decision. The command records the response; it doesn’t verify anyone’s identity. Partial confirmation leaves the status at `на проверке` (under review). An accepted task isn’t closed yet.
 
-1. Проверь diff, добавь точные файлы в индекс, выполни `tf validate --index`, зафиксируй карточку и доску. После разрешённого push сверь SHA PR с **последним** коммитом. Проверь CI. Слияние — отдельно по разрешению.
-2. Обнови локальную базу. Проверь в ней принятую карточку и проверенные файлы. При расхождении не подменяй `revision` и `seal` — выясни причину, при необходимости верни на проверку.
-3. Выполни `tf close T-01` из актуальной базы или отдельной ветки закрытия от неё. Обнови `tf board`, зафиксируй и доставь закрытие в базу по её правилам. При защищённой ветке это отдельный PR. Пока закрытие только локально, другой исполнитель его не увидит.
-4. Проверь в обновлённой базе `tf show T-01`, `tf validate`, `tf next`. В общем режиме отдельно сними бронь. Удаление ветки — только по правилам проекта и с разрешением.
+1. Review the diff, stage only the intended files, run `tf validate --index`, and commit the card and board. After an authorized push, check that the PR head SHA matches the **latest** commit. Check CI. Merging requires separate permission.
+2. Update the local base branch. Verify the accepted card and the files you checked on that branch. If anything differs, don’t overwrite `revision` or `seal`. Find the cause and send the task back for review if needed.
+3. Run `tf close T-01` on the up-to-date base branch or on a separate closure branch created from it. Run `tf board`, commit the closure, and get it into the base branch under the project’s rules. A protected branch requires a separate PR. Others can’t see a closure that exists only locally.
+4. On the updated base branch, run `tf show T-01`, `tf validate`, and `tf next`. In shared mode, remove the claim separately. Delete the branch only with permission and in accordance with the project’s rules.
 
-**Проверка слияния в CI.** Из чистой рабочей копии итогового коммита с полной историей запусти `python3 -I "$KIT/scripts/taskflow.py" validate --base "$BASE_SHA"`. `KIT` — доверенный комплект вне проверяемой ветки. `BASE_SHA` — полный SHA актуальной целевой ветки до слияния, полученный от CI. База должна быть предком кандидата. При изменении базы собери и проверь новый результат. Не подставляй `HEAD` вместо базы. Команда сверяет новые и содержательно изменённые закрытия с деревом кандидата. Одни лишь HTML-комментарии без изменения условий и отметок не создают нового закрытия. Для прежних закрытий проверяется результат на момент их интеграции, а не последующие изменения кода. Обычный `validate` проверяет закрытие на момент его появления по первому родителю; он не заменяет проверку с явной базой. Локальные хуки не работают на сервере и при fast-forward.
+**Check the merge in CI.** From a clean working tree at the resulting merge commit with full history, run `python3 -I "$KIT/scripts/taskflow.py" validate --base "$BASE_SHA"`. `KIT` must point to a trusted kit outside the branch under test. `BASE_SHA` is the full SHA supplied by CI for the current tip of the target branch before the merge. The base must be an ancestor of the candidate. If the base changes, rebuild and recheck the merge result. Don’t substitute `HEAD` for the base. The command checks new and substantively changed closures against the candidate tree. Changes to HTML comments alone don’t count as a new closure if the requirements and checkboxes are unchanged. For earlier closures, the check uses the result at the time of integration, not subsequent code changes. Plain `validate` checks a closure when it first appears in first-parent history. It doesn’t replace validation with an explicit base. Local hooks don’t run on the server or during a fast-forward.
 
-## 6. Несколько исполнителей
+## 6. Work with multiple contributors
 
-Только для доверенных клонов. Нужен один `origin` с одинаковым адресом для чтения и записи, единая база, разрешённая служебная ветка `taskflow-reservations`. Запрети её удаление, force-push и посторонние изменения; исключи её из развёртывания. Включи `parallel_tasks = true` в базе и обнови **все** клоны. Не смешивай режимы. Метаданные брони (имя, ветка, пути, случайные ID рабочей копии и цикла) остаются в истории Git. `cycle` связывает карточку с конкретным взятием: не переноси его вручную. В занятой ветке вторая задача недоступна даже при разных путях. Выбирай следующую задачу из актуальной базы в отдельной рабочей копии.
+Use shared mode only with trusted clones. You need one `origin` with the same fetch and push URL, a common base branch, and permission to use the dedicated `taskflow-reservations` branch. Protect that branch against deletion, force-pushes, and unrelated changes. Exclude it from deployments. Set `parallel_tasks = true` on the base branch and update **all** clones. Don’t mix modes. Claim metadata (name, branch, paths, and random IDs for the working tree and claim cycle) stays in Git history. `cycle` ties the card to a specific claim. Never transfer it manually. A branch with an active claim can’t take a second task, even if the paths don’t overlap. Pick the next task from the up-to-date base branch in a separate working tree.
 
-- `next`, `blocked`, `doctor`, `resume`, `handoff` и `board` могут читать `origin`. Недоступный сервер не означает свободную задачу. `validate` доступна локально.
-- От актуальной базы создай уникальную ветку. Только при наличии разрешения на запись брони — `tf take T-01 --publish`. Это push служебного коммита, не кода проекта. Захват проверяет ID, ветку и вложенные пути. Одновременная запись может потребовать повторить `blocked` и `take`. Не начинай до успешного ответа. Не меняй область после взятия; освободи и переоформи задачу.
-- При таймауте или обрыве после записи сверяй `blocked` и `show`. Если после записи общей брони карточка ещё свободна, при совпадении исходной копии, маркера, ветки, владельца, UUID, базы, области и разрешения повтори тот же `take` (например, `tf take T-01 --owner Demo --publish`). Даже если обрывался `take-next`, не повторяй его: он начинает выбор из основной ветки. `cycle resume` предназначен только для локальных серий. Сверь статус «в работе», владельца, ветку и прежний UUID. Если поменялся только приоритет, обнови ветку и повтори взятие: UUID сохранится. Если изменилась область, не расширяй старую бронь. Убедись, что работа не началась и карточка свободна в исходной ветке и в `origin`. Только с отдельного разрешения отмени прерванное взятие командой `tf unreserve T-01 --publish --abort-cycle "$CYCLE"`, где `CYCLE` — UUID из `blocked`. Сверь `blocked` ещё раз. Для отмены нужна исходная локальная запись о намерении в Git-каталоге этой рабочей копии. При её утрате или сбое на прежней версии остановись и согласуй восстановление с администратором. Не копируй служебный ID между клонами. После `release` снимай бронь в исходной ветке либо, если освобождение уже вошло в базу, с обновлённой карточкой в той же рабочей копии; после закрытия или отмены — после проверки этого состояния в `origin`, в исходной рабочей копии: `tf unreserve T-01 --publish`.
-- Автоматического истечения нет. При потере копии останови взятия, сверь владельца, ветку и фактический результат. Администратор по отдельному решению может удалить только осиротевшую запись из `claims` файла `reservations.json` обычным коммитом поверх актуальной служебной ветки с проверкой diff. Не обнуляй ветку. После любой ошибки проверь фактическое состояние перед повтором.
+- `next`, `blocked`, `doctor`, `resume`, `handoff`, and `board` may read from `origin`. An unreachable server doesn’t mean the task is available. You can run `validate` locally.
+- Create a unique branch from the up-to-date base branch. Run `tf take T-01 --publish` only with permission to write the claim. This pushes a bookkeeping commit, not project code. The claim checks the ID, branch, and nested paths. Concurrent writes may require you to rerun `blocked` and `take`. Don’t start work until the claim succeeds. Don’t change the scope after claiming a task. Release it and revise the task definition first.
+- After a timeout or an interruption following a write, check `blocked` and `show`. If the shared claim was recorded but the card is still available, repeat the same `take` (for example, `tf take T-01 --owner Demo --publish`) only if the original working tree, marker, branch, owner, UUID, base, and scope all match and permission still holds. Even if `take-next` was interrupted, don’t repeat it: it starts selection from the base branch. `cycle resume` is for local batches only. Verify the status `в работе` (in progress), the owner, the branch, and the original UUID. If only the priority changed, update the branch and retry the claim. The UUID will stay the same. If the scope changed, don’t extend the old claim. Verify that work hasn’t started and the card is available both on the original branch and on `origin`. Only with separate permission, abort the interrupted claim with `tf unreserve T-01 --publish --abort-cycle "$CYCLE"`, where `CYCLE` is the UUID from `blocked`. Check `blocked` again. Aborting requires the original local record of intent in this working tree’s Git directory. If that record is lost or the failure occurred on an older version, stop and agree on a recovery procedure with the administrator. Don’t copy the internal ID between clones. After `release`, remove the claim on the original branch or, if the release is already on the base branch, with the updated card in the same working tree. After closure or cancellation, first verify that state on `origin`, then remove the claim from the original working tree: `tf unreserve T-01 --publish`.
+- Claims don’t expire automatically. If the working tree is lost, pause new claims and verify the owner, branch, and actual result. With separate approval, an administrator may remove only the orphaned entry from `claims` in `reservations.json`. Review the diff and make a normal commit on top of the current tip of the dedicated branch. Don’t reset the branch. After any error, check the actual state before retrying.
 
-## 7. Исправление и обновление
+## 7. Troubleshoot and upgrade
 
-**Переход на 1.1.** Сохраните исходную версию и локальные правки. Сверьте все рабочие копии: если CI сравнивает скрипт с основной веткой или проверяет его хеш, согласуйте замену доверенной версии отдельно. Не отключайте проверку. После `upgrade` сверьте `--version`, `doctor`, `validate` и доску по правилам проекта. Для отката восстановите прежнюю пару `taskflow.py` и `.taskflow.sha256` из одной копии, не откатывая карточки вместе с ней.
+**Upgrading to 1.1.** Save the original version and local changes. Check all working trees. If CI compares the script against the base branch or verifies its hash, get separate approval to replace the trusted version. Don’t disable the check. After `upgrade`, check `--version`, `doctor`, `validate`, and the board under the project’s rules. To roll back, restore the previous `taskflow.py` and `.taskflow.sha256` together from the same copy without rolling back the cards.
 
-Для задач с [проверками из личного списка](references/checks.md) смена хеша CLI делает прежний отчёт неактуальным. Перед `review` заново выполните согласованные проверки. Даже если меняется только номер версии, не переносите результат старого запуска. Для [проверки алгоритмов](references/quality.md) используйте полный комплект с `check_grid.py`, а не одиночный встроенный скрипт.
+For tasks with [checks from your personal command list](references/checks.md), a change to the CLI hash invalidates the previous report. Rerun the approved checks before `review`. Don’t reuse results from an earlier run even if only the version number changed. For [algorithm checks](references/quality.md), use the full kit with `check_grid.py`, not just the vendored script.
 
-- `tf release T-01 --reason 'Передача'` освобождает активную работу, `tf cancel T-01 --reason 'Дубликат'` отменяет задачу. Сначала согласуй замену зависимостей. Если другие работы уже опираются на закрытую задачу, заведи новую регрессию. Не переписывай историю.
-- `tf doctor` — диагностика; `tf validate T-01` — выборочная проверка; перед передачей проверяй всю очередь. `board` обновляет только блок между маркерами в `docs/backlog/README.md`. При конфликте сверяй карточки, а не две версии вычисленной таблицы. Для пустого вывода `pending` нет ожидающих пунктов в этой ветке.
-- Из комплекта: `python3 "$KIT/scripts/taskflow.py" upgrade --dry-run`, затем `upgrade` без флага. Обновляется только неизменённая проектная копия с контрольной суммой. После прерывания сверь скрипт и `.taskflow.sha256` с доверенным источником. Шаблон, правила и хуки обновляются отдельно после просмотра diff. После обновления скрипта для подключения проверки слияния повтори согласованное `init --vendor --hooks` из комплекта, затем `doctor`.
-- **С 0.2:** сохрани чистую точку возврата, работай в отдельной ветке. Старый скрипт без суммы автоматически не заменяется. Сравни и сохрани собственные правки. В чистой временной копии создай каркас 1.0 через `init --vendor`, перенеси согласованную пару скрипт + сумма, `config.toml`, обнови шапку, шаблон и хук вручную. Не затирай карточки. Старый статус `свободна` читается. Сквозные ссылки обязательны для нового `format: 1`; старые пустые заготовки явно переведи в `черновик`. Старые незавершённые проверки верни через `reopen`, дополни ссылки и перепроверь. Запусти `doctor`, `validate`, `board` и тестовый цикл до принятия изменений.
+- `tf release T-01 --reason 'Handoff'` releases an active task. `tf cancel T-01 --reason 'Duplicate'` cancels a task. Agree on replacement dependencies first. If other work already relies on a closed task, open a new regression task. Don’t rewrite history.
+- Use `tf doctor` for diagnostics and `tf validate T-01` to check a single task. Validate the entire backlog before handoff. `board` updates only the block between the markers in `docs/backlog/README.md`. To resolve a conflict, compare the cards rather than the two versions of the generated table. Empty `pending` output means there are no pending items on this branch.
+- From the kit, run `python3 "$KIT/scripts/taskflow.py" upgrade --dry-run`, then `upgrade` without the flag. Only an unmodified project copy with a checksum can be upgraded. After an interruption, compare the script and `.taskflow.sha256` against a trusted source. Update the template, rules, and hooks separately after reviewing the diff. To enable the merge check after upgrading the script, rerun the approved `init --vendor --hooks` from the kit, then run `doctor`.
+- **Upgrading from 0.2:** Save a clean rollback point and work on a separate branch. The upgrade won’t automatically replace an old script without a checksum. Compare and preserve your custom changes. In a clean temporary working tree, generate the 1.0 project files with `init --vendor`. Transfer the approved script and matching checksum along with `config.toml`, then update the board header, template, and hook manually. Don’t overwrite cards. The old status `свободна` (available) is still recognized. The new `format: 1` requires cross-references between checks and acceptance criteria. Explicitly set old empty stubs to `черновик` (draft). Use `reopen` to return unfinished reviews to active work, fill in the missing references, and repeat the checks. Run `doctor`, `validate`, `board`, and a test cycle before accepting the changes.
 
-## 8. Безопасное возобновление и перенос
+## 8. Resume and migrate safely
 
-Для повторяемого импорта используйте `tf new --key report:daily:csv --title 'Отчёт за день' --files 'out/daily.csv'`. Ключ записывается вместе с карточкой. Повтор с тем же префиксом, типом, приоритетом, названием, файлами и зависимостями возвращает существующий ID. При расхождении сверьте карточку, не придумывайте новый ключ. Блокировка защищает одну рабочую копию, не независимые клоны. Для старых записей без ключа сначала выполните сверку по смыслу. Подробно — [проверки переноса](references/migration.md).
+For repeatable imports, use `tf new --key report:daily:csv --title 'Daily report' --files 'out/daily.csv'`. The key is saved with the card. Repeating the command with the same prefix, type, priority, title, files, and dependencies returns the existing ID. If anything differs, inspect the card rather than inventing a new key. The lock protects one working tree, not independent clones. For older entries without a key, first compare the intended outcomes. See [migration checks](references/migration.md) for details.
 
-В карточках `format: 1` пустой `files` допустим для черновика, но не для `ready`, начала работы или `review`. Если переменная обязательна, а пустая строка разрешена, в Bash используйте `${FILES?}` вместо `${FILES:?}`. Если `--files` не задан, черновик также сохранится. Заведомо пустой путь не заменяйте фиктивным. В старом формате правила совместимости отличаются.
+On `format: 1` cards, an empty `files` list is valid for a draft but not for `ready`, starting work, or `review`. In Bash, if a variable must be set but may contain an empty string, use `${FILES?}` rather than `${FILES:?}`. Omitting `--files` also saves a draft. Don’t substitute a dummy path for an empty one. Compatibility rules differ for the older format.
 
-Перед `review` запишите в «Доказательства» для каждой самопроверки отдельную строку наподобие `ST1: проверена сборка abc, команда …, выход 0, журнал …`. Ссылка должна вести на фактический результат. Проверяются идентификаторы и наличие свидетельства, не истинность текста. CLI не запускает команды из карточки. Для заявленных путей в HEAD нужен файл или содержимое каталога. При намеренном удалении внесите путь одновременно в `files` и `deleted: [old/report.csv]`: он должен быть в основной ветке и отсутствовать в HEAD. Это не доказывает соответствие результата условиям задачи.
+Before `review`, add a separate line under `Доказательства` (Evidence) for each self-check, for example `ST1: checked build abc, command …, exit code 0, log …`. The link must point to the actual result. The CLI checks the IDs and the presence of evidence, not whether the text is true. It doesn’t run commands from the card. Each declared path must point to a file or a directory with contents in HEAD. For an intentional deletion, include the path in both `files` and `deleted: [old/report.csv]`. It must exist on the base branch and be absent from HEAD. This doesn’t prove the result meets the task requirements.
 
-Перед взятием обновите рабочую ветку от согласованной базы. Если обнаружены флаги `assume-unchanged` или `skip-worktree`, проверьте состояние индекса, не сбрасывайте настройки автоматически. После сбоя проверьте `show`, `blocked`, рабочую ветку и цикл. Если карточка уже записана, не берите её заново. При штатном снятии завершённой брони `unreserve` удаляет только совпадающий маркер этого цикла. Чужой маркер оставляет на месте.
+Before claiming a task, update the work branch from the agreed base branch. If you find `assume-unchanged` or `skip-worktree` flags, inspect the index rather than clearing the flags automatically. After a failure, check `show`, `blocked`, the work branch, and the claim cycle. If the card already records the claim, don’t claim it again. When a completed claim is removed normally, `unreserve` deletes only the matching marker for that cycle. It leaves any other marker in place.
 
-## 9. Проверка самого навыка
+## 9. Test the skill itself
 
-Из корня комплекта:
+From the kit root, run:
 
 ```sh
 python3 scripts/taskflow.py --version
@@ -186,8 +190,8 @@ python3 -m unittest discover -s scripts
 python3 scripts/check_invariants.py
 ```
 
-Тесты создают временные Git-репозитории, включая локальный bare-сервер. Они не требуют доступа к GitHub.
+The tests create temporary Git repositories, including a local bare repository that acts as a server. They don’t require GitHub access.
 
-Для CI проекта проверяй **предлагаемый результат слияния** из чистого клона с полной историей: `python3 -I "$KIT/scripts/taskflow.py" validate --base "$BASE_SHA"`. Используй доверенный комплект и полный SHA актуальной целевой ветки, не SHA проверяемого кандидата. Если база изменилась, пересобери результат и повтори проверку. Команда не выполняет тесты приложения и не удостоверяет личность проверяющего.
+In project CI, check the **proposed merge result** in a clean clone with full history: `python3 -I "$KIT/scripts/taskflow.py" validate --base "$BASE_SHA"`. Use a trusted kit and the full SHA of the current target branch tip, not the candidate SHA. If the base changes, rebuild the merge result and repeat the check. The command doesn’t run application tests or verify the reviewer’s identity.
 
-[Правила работы с очередью](templates/README-header.md)
+[Backlog workflow rules](templates/README-header.md)

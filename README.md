@@ -1,15 +1,17 @@
 # task-backlog
 
-С навыком `task-backlog` Hermes Agent ведёт задачи прямо в Git. В новом чате можно продолжить работу с того же места: в карточке видно, о чём договорились, что уже проверили и что делать дальше.
+**English** | [Русский](README.ru.md)
 
-## Как это работает
+With `task-backlog`, Hermes Agent tracks tasks in Git. Start a new chat and pick up where you left off. Each task card records what you agreed on, what’s been checked, and what to do next.
 
-Допустим, вы просите Hermes:
+## How it works
 
-> Добавь экспорт отчёта в CSV. Если за выбранный период нет данных, оставь только заголовки столбцов.
+Say you ask Hermes:
 
-Hermes запишет оба условия в карточку, проверит экспорт с данными и без них и сохранит результаты. Если нужно убедиться, что Excel правильно показывает кириллицу на вашем компьютере, эта проверка останется открытой до вашего подтверждения.
+> Add CSV export to the report. If there’s no data for the selected period, include only the column headers.
 
-На общей доске видно, за что можно взяться сейчас и какие задачи ждут вашего решения. Карточки хранятся в `docs/backlog/cards/` рядом с кодом. Отдельный трекер не нужен.
+Hermes writes both requirements on the card, tests the export with and without data, and records the results. If you need to check that Excel displays Cyrillic text correctly on your computer, that check stays open until you confirm it.
 
-**[Подключить к проекту](USAGE.md)** · [Шаблон карточки](templates/card.md) · [Инструкция для Hermes](SKILL.md) · [Что нового](CHANGELOG.md)
+The board shows which tasks you can start now and which ones need your input. Cards live alongside your code in `docs/backlog/cards/`. You don’t need a separate issue tracker.
+
+**[Set up your project](USAGE.md)** · [Card template](templates/card.md) · [Instructions for Hermes](SKILL.md) · [Changelog](CHANGELOG.md)
