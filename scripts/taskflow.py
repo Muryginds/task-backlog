@@ -20,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 BACKLOG = Path("docs/backlog")
 CARDS = BACKLOG / "cards"
@@ -200,6 +200,20 @@ def main(argv=None, root=None):
         if command == 'unreserve':
             view.add_argument('--publish',action='store_true')
             view.add_argument('--abort-cycle',metavar='UUID',help='отменить прерванное взятие из этой копии')
+    series = sub.add_parser('series', allow_abbrev=False, help='независимые PR без автоматической приёмки')
+    actions = series.add_subparsers(dest='step', required=True)
+    actions.add_parser('report', help='только текущие карточки, без сети и захвата')
+    for op in ('status', 'take'):
+        part = actions.add_parser(op, allow_abbrev=False, help='сверить origin' + (' и взять задачу' if op == 'take' else ' без захвата'))
+        part.add_argument('--owner', required=True)
+        part.add_argument('--max-pr', type=int, required=True, help='предел открытых PR (1..100)')
+        part.add_argument('--until', type=int, required=True, help='срок старта в секундах Unix')
+        part.add_argument('--base-tip', required=True, help='полный SHA согласованной базы')
+        if op == 'take':
+            part.add_argument('--expect', required=True, metavar='ID')
+            part.add_argument('--snapshot', required=True, help='отпечаток из series status')
+            part.add_argument('--verified', action='append', default=[], metavar='ID=SHA',
+                              help='исполнитель сверил открытый PR и проверки этой вершины; повторить для каждого')
     cycle = sub.add_parser('cycle',allow_abbrev=False,help='ограниченный локальный цикл A4')
     steps = cycle.add_subparsers(dest='step',required=True)
     for op in ('start','status','resume','check','review','stop'):
@@ -240,7 +254,7 @@ def main(argv=None, root=None):
                 guard(root / path)
             return dispatch(root, args)
     except BrokenPipeError:
-        if args.cmd in ('check','cycle'):
+        if args.cmd in ('check','cycle','series'):
             # A partial report is never a successful check, even through a pipe.
             with open(os.devnull,'w') as sink:
                 os.dup2(sink.fileno(),sys.stdout.fileno())
@@ -251,6 +265,8 @@ def main(argv=None, root=None):
 
 
 def dispatch(root, args):
+    if args.cmd == 'series':
+        return cmd_series(root, args)
     if args.cmd == 'cycle':
         return cmd_cycle(root,args)
     if args.cmd == 'check':
@@ -1204,6 +1220,8 @@ class LocalCycle:
         if errors:
             raise CardError('; '.join(errors))
         base = cards.policy.get('base_branch') or base_branch(root)
+        if cards.policy.get('review_series'):
+            raise CardError('cycle: review_series требует series take')
         if strict_review(root,cards,'parallel_tasks'):
             raise CardError('cycle: общий режим требует отдельной сверки брони и разрешения; публикации нет')
         common = self.path.parent
@@ -1402,6 +1420,8 @@ def select_next(root, args, *, cycle=None, recover=False):
     cards = load_cards(root)
     base = cards.policy.get('base_branch') or base_branch(root)
     tip = checked(root, 'rev-parse', '--verify', 'refs/heads/' + base)
+    if cards.policy.get('review_series'):
+        raise CardError('review_series: используйте только series take')
     initial = cycle.run['current']['branch'] if recover else base
     clean_start(root, base, initial, tip)
     errors = validate_all(cards)
@@ -1490,6 +1510,229 @@ def cmd_take_next(root, args, *, cycle=None, recover=False):
                         'не берите другую задачу до сверки') from exc
 
 
+# ---------- Independent review PRs; acceptance is never a series action ----------
+
+def pending_notes(card):
+    notes = COMMENT_RE.sub('', card_secs(card, 'Заметки'))
+    return '\n'.join(line.strip().removeprefix('- ').strip() for line in notes.splitlines()
+                     if not blank(line)) or '—'
+
+
+def series_report(cards):
+    errors = validate_all(cards)
+    if errors:
+        raise CardError('; '.join(errors))
+    active = {i: c for i, c in cards.items() if status_of(c) in ACTIVE}
+    blocked, questions, reviews, eligible = {}, [], [], []
+    for c in sorted(cards.values(), key=sort_key):
+        cid, m, state = cid_of(c), meta_of(c), status_of(c)
+        if state in FREE or state == 'уточняется':
+            deps = [d for d in deps_of(c) if status_of(cards[d]) != 'закрыта']
+            occupied = {}
+            for other, claim in active.items():
+                paths = [p for p in files_of(c) if any(paths_overlap(p, q) for q in files_of(claim))]
+                if paths:
+                    occupied[other] = paths
+            if state == 'уточняется':
+                questions.append(dict(id=cid, title=m['title'], question=pending_notes(c),
+                                      dependencies=deps, occupied=occupied))
+                continue
+            reasons = blocked_reason(cards, cid)
+            if not files_of(c) and not needs_scope(c):
+                reasons.append('уточните files')
+            if reasons:
+                blocked[cid] = dict(dependencies=deps, occupied=occupied, reasons=reasons)
+            else:
+                eligible.append(cid)
+        elif state == 'на проверке':
+            manual = [t for ok, t in checklist(card_secs(c, 'Проверки оператором')) if not ok]
+            reviews.append(dict(id=cid, pr=m.get('pr'), manual=manual, branch=m['branch']))
+    return dict(decision='inspect', eligible=eligible, blocked=blocked, questions=questions,
+                reviews=reviews, active={i: status_of(c) for i, c in active.items()})
+
+
+def series_refs(root, base, tip, own):
+    # Compare live heads to the remote-tracking snapshot; do not fetch or push.
+    raw = checked(root, 'ls-remote', '--heads', 'origin')
+    live = {ref.removeprefix('refs/heads/'): oid for oid, ref in
+            (line.split('\t') for line in raw.splitlines())}
+    refs = checked(root, 'for-each-ref', '--format=%(refname)%09%(objectname)',
+                   'refs/heads', 'refs/remotes', 'refs/replace')
+    local, tracked = {}, {}
+    for line in refs.splitlines():
+        ref, oid = line.split('\t')
+        if ref.startswith('refs/heads/'):
+            local[ref.removeprefix('refs/heads/')] = oid
+        elif ref.startswith('refs/remotes/origin/'):
+            if ref != 'refs/remotes/origin/HEAD':
+                tracked[ref.removeprefix('refs/remotes/origin/')] = oid
+        else:
+            raise CardError(f'series: проверьте дополнительную ссылку {ref}')
+    if live.get(base) != tip or local.get(base) != tip or live != tracked:
+        raise CardError('series: база или ветки origin изменились; сверьте все ссылки')
+    if own and (local.pop(own, None) != tip or own in live):
+        raise CardError('series: изменилась новая ветка')
+    if 'taskflow-reservations' in local or 'taskflow-reservations' in live:
+        raise CardError('series: сверьте общую бронь')
+    return local, live
+
+
+def series_preflight(root, common, cards, base, tip, own):
+    if not cards.policy.get('review_series') or strict_review(root, cards, 'parallel_tasks'):
+        raise CardError('series: нужен согласованный локальный режим [execution] review_series = true')
+    clean_start(root, base, own or base, tip)
+    if any(status_of(c) in ACTIVE for c in cards.values()):
+        raise CardError('series: активная задача в базе; проверьте resume и pending')
+    if LocalCycle(root, common/'taskflow-cycle.json', argparse.Namespace(key='')).book['active'] is not None:
+        raise CardError('series: есть активный cycle')
+    if (os.getenv('GIT_REPLACE_REF_BASE') or any(common.glob('taskflow-pending-*'))
+            or any(common.glob('worktrees/*/taskflow-pending-*'))):
+        raise CardError('series: проверьте Git replace и незавершённые брони')
+    committed_queue(root, cards, tip)
+    visible_index(root, ['.'])
+    for field in checked(root, 'worktree', 'list', '--porcelain', '-z').split('\0'):
+        if field == 'detached':
+            raise CardError('series: проверьте рабочую копию с detached HEAD')
+        if field.startswith('worktree '):
+            other = Path(field.removeprefix('worktree ')).resolve(strict=True)
+            if other != root:
+                if (checked(other, 'rev-parse', '--show-toplevel') != str(other) or
+                        checked(other, '--no-optional-locks', 'status', '--porcelain', '-uall',
+                                '--ignore-submodules=none')):
+                    raise CardError(f'series: проверьте рабочую копию {other}')
+                visible_index(other, ['.'])
+
+
+def series_reviews(root, cards, args, base, local, live):
+    tip = args.base_tip
+    pending, heads, urls = {}, {}, set()
+    automatic = {f'feat/{cid}-work': cid for cid in cards}
+    for name in sorted((set(local) | set(live)) - {base}):
+        refs = {refs[name] for refs in (local, live) if name in refs}
+        matched = False
+        for oid in sorted(refs):
+            changed = checked(root, 'diff', '--name-only', '--no-renames', '-z', tip, oid, '--', str(CARDS))
+            for path in changed.split('\0'):
+                p = Path(path)
+                if p.parent != CARDS or p.suffix != '.md' or p.name.startswith('_'):
+                    continue
+                if not checked(root, 'ls-tree', oid, '--', ':(literal)' + path):
+                    continue
+                card = read_card(root / p, git_blob(root, oid, path))
+                if 'error' in card:
+                    raise CardError(f'series: проверьте {name}: {path}')
+                if status_of(card) not in ACTIVE:
+                    continue
+                cid, meta = p.stem, meta_of(card)
+                if (cid not in cards or status_of(cards[cid]) not in FREE or
+                        status_of(card) != 'на проверке' or meta.get('owner') != args.owner or
+                        name != f'feat/{cid}-work' or meta.get('branch') != name or
+                        local.get(name) != oid or live.get(name) != oid or len(refs) != 1):
+                    raise CardError(f'series: {name} / {cid}: сверьте назначение, публикацию и resume')
+                view = Backlog()
+                view.update(cards)
+                view.policy = cards.policy
+                view[cid] = card
+                errors = validate_all(view)
+                if errors:
+                    raise CardError('; '.join(errors))
+                if (meta.get('format') != '1' or not files_of(card) or not valid_url(meta.get('pr', ''))
+                        or meta['pr'] in urls or filled(meta.get('autonomy')) or
+                        meta.get('revision') != revision(root, card, oid)):
+                    raise CardError(f'series: {cid}: проверьте PR, формат, цикл и revision')
+                agreed_diff(root, card, oid, tip, base, board_cards=view)
+                pending[cid], heads[cid] = card, oid
+                urls.add(meta['pr'])
+                matched = True
+        if name in automatic and not matched:
+            raise CardError(f'series: {name}: незавершённая или старая ветка, проверьте resume')
+    return pending, heads
+
+
+def series_decision(eligible, used, maximum, until, now):
+    if now >= until:
+        return 'expired', None
+    if used >= maximum:
+        return 'limit', None
+    if not eligible:
+        return 'blocked', None
+    return 'take', eligible[0]
+
+
+def series_state(root, common, args, own=None):
+    cards = load_cards(root)
+    errors = validate_all(cards)
+    if errors:
+        raise CardError('; '.join(errors))
+    base, tip, owner = cards.policy.get('base_branch') or base_branch(root), args.base_tip, args.owner
+    if (not filled(owner) or not owner.isprintable() or owner != owner.strip() or owner.startswith('[')
+            or owner != owner.strip("'\"") or not 1 <= args.max_pr <= 100):
+        raise CardError('series: проверьте --owner и --max-pr (1..100)')
+    series_preflight(root, common, cards, base, tip, own)
+    local, live = series_refs(root, base, tip, own)
+    pending, heads = series_reviews(root, cards, args, base, local, live)
+    availability(root, cards)
+    cards.update(pending)
+    for cid, card in cards.items():
+        if status_of(card) in FREE and meta_of(card).get('format') != '1':
+            cards.obstacles.setdefault(cid, []).append('нужна постановка format: 1')
+    state = series_report(cards)
+    for review in state['reviews']:
+        review['head'] = heads[review['id']]
+    state.update(owner=owner, base=base, base_tip=tip, maximum=args.max_pr, until=args.until)
+    state['decision'], state['target'] = series_decision(state['eligible'], len(heads),
+                                                         args.max_pr, args.until, time.time())
+    if own and series_refs(root, base, tip, own) != (local, live):
+        raise CardError('series: локальные ссылки или origin изменились во время сверки')
+    state['snapshot'] = digest(json.dumps([state, local, live], sort_keys=True).encode())
+    return state
+
+
+def series_check(state, args):
+    if (state['decision'] != 'take' or state['target'] != args.expect or state['snapshot'] != args.snapshot):
+        raise CardError('series: изменились условия или цель; сверьте series status')
+    required = [r['id'] + '=' + r['head'] for r in state['reviews']]
+    if sorted(required) != sorted(args.verified):
+        raise CardError('series: нужны точные --verified ID=SHA всех проверенных открытых PR')
+
+
+def cmd_series(root, args):
+    if args.step == 'report':
+        print(json.dumps(series_report(load_cards(root)), ensure_ascii=False))
+        return 0
+    if checked(root, 'rev-parse', '--show-toplevel') != str(root):
+        raise CardError('series: нужен корень Git')
+    common = Path(checked(root, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+    with serialized(common):
+        state = series_state(root, common, args)
+        if args.step == 'status':
+            print(json.dumps(state, ensure_ascii=False))
+            return 0
+        series_check(state, args)
+        cid, base, tip = args.expect, state['base'], args.base_tip
+        branch = f'feat/{cid}-work'
+        take = argparse.Namespace(cmd='take', id=cid, owner=args.owner, branch=branch, publish=False)
+
+        def verify():
+            # Recompute after checkout (including hooks), never copy a sibling claim to disk.
+            series_check(series_state(root, common, args, branch), args)
+            clean_start(root, base, branch, tip)
+            if time.time() >= args.until:
+                raise CardError('series: срок старта истёк')
+
+        try:
+            checked(root, 'switch', '--no-track', '-c', branch, tip)
+            with contextlib.redirect_stdout(sys.stderr):
+                result = cmd_transition(root, take, verify_start=verify)
+            if result:
+                raise CardError('series: захват не подтверждён')
+        except (OSError, ValueError, CardError, SystemExit) as exc:
+            raise CardError(f'{exc}; проверьте {branch}, git status и show {cid}; не повторяйте захват') from exc
+        print(json.dumps(dict(decision='work', task=cid, branch=branch, owner=args.owner,
+                              base_tip=tip), ensure_ascii=False))
+        return 0
+
+
 def cmd_next(root):
     cards = load_cards(root)
     errs = validate_all(cards)
@@ -1570,7 +1813,10 @@ def cmd_board(root):
     errs = validate_all(cards)
     if errs:
         return report(errs)
-    availability(root,cards)
+    # An open series can have several sibling PRs. Keep each board branch-local
+    # and reproducible from its own cards, independent of the reviewer’s refs.
+    if not cards.policy.get('review_series'):
+        availability(root,cards)
     path = root / README
     before = path.read_bytes() if path.is_file() else b''
     text = before.decode('utf-8-sig').replace('\r\n', '\n')
@@ -1735,7 +1981,7 @@ def scope_paths(paths, declared):
     return sorted(paths)
 
 
-def agreed_diff(root,card,tip,base,branch):
+def agreed_diff(root,card,tip,base,branch, *, board_cards=None):
     if (not isinstance(base,str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})',base)
             or branch!=(policy(root).get('base_branch') or base_branch(root))
             or branch==meta_of(card).get('branch')):
@@ -1769,12 +2015,14 @@ def agreed_diff(root,card,tip,base,branch):
                 if not checked(root,'ls-tree',ref,'--',p).startswith('100644 blob '):
                     raise CardError('quality: изменён режим служебного файла '+p)
     if str(README) in paths:
-        original = git_blob(root,base,README).decode('utf-8')
+        source = git_blob(root,base,README)
+        original = source.decode('utf-8-sig').replace('\r\n', '\n')
         if original.count(BOARD_START)!=1 or original.count(BOARD_END)!=1 or original.index(BOARD_END)<original.index(BOARD_START):
             raise CardError('quality: повреждены маркеры доски')
         head,tail = original.split(BOARD_START)[0],original.split(BOARD_END)[1]
-        expected = head+BOARD_START+('\r\n' if '\r\n' in original else '\n')+render_board(load_cards(root))+BOARD_END+tail
-        if git_blob(root,tip,README)!=expected.encode():
+        board = render_board(load_cards(root) if board_cards is None else board_cards)
+        expected = encode_like(head + BOARD_START + '\n' + board + BOARD_END + tail, source)
+        if git_blob(root,tip,README) != expected:
             raise CardError('quality: изменена доска, сверьте board и заголовок')
         paths.remove(str(README))
     return scope_paths(paths,[norm_path(p) for p in files_of(prior)])
@@ -2320,6 +2568,8 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
                                         (cmd=='reopen' and status=='закрыта'))):
         changes['autonomy']='—'
     shared = cards.policy.get('parallel_tasks',False)
+    if cmd == 'take' and verify_start is None and strict_review(root, cards, 'review_series'):
+        raise CardError('review_series: используйте только series take')
     if cmd in ('review','accept','close'):
         visible_index(root,[str(CARDS),str(CONFIG)])
     if cmd in ('take','review') and needs_scope(card):
@@ -2766,6 +3016,7 @@ def policy(root):
 def parse_policy(root, text):
     rules = tomllib.loads(text.removeprefix('\ufeff'))
     supported = tomllib.loads(DEFAULT_CONFIG)
+    supported['execution']['review_series'] = False
     supported['workflow']['require_checks'] = False
     supported['workflow']['require_quality'] = False
     supported['project']['base_branch'] = ''
@@ -2777,6 +3028,8 @@ def parse_policy(root, text):
             if k not in supported[group] or type(v) is not type(supported[group][k]):
                 raise CardError(f'неверный параметр {group}.{k}')
             flat[k] = v
+    if flat.get('review_series') and flat.get('parallel_tasks'):
+        raise CardError('review_series несовместим с parallel_tasks')
     if (flat.get('default_priority', 'P2') not in PRIORITIES or
             not re.fullmatch('[A-Z][A-Z0-9]*',flat.get('prefix','T'))):
         raise CardError('проверьте default_priority и prefix')
@@ -2901,7 +3154,7 @@ def inspect_queue(root,args):
         wait = [t for ok,t in checklist(card_secs(card,'Проверки оператором')) if not ok]
         if cmd == 'pending':
             if status == 'уточняется':
-                print(heading, first_line(card_secs(card,'Заметки')))
+                print(heading, pending_notes(card))
             elif status == 'на проверке':
                 print(heading, *wait or ['подтвердить результат без MT'], sep='\n  ')
         elif cmd == 'blocked' and status in FREE and not ready(cards,cid):

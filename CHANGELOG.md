@@ -2,6 +2,11 @@
 
 **English** | [Русский](CHANGELOG.ru.md)
 
+## 1.2.0 — 2026-12-28
+
+- [Review series](references/series.md): one contributor can move from a published PR to independent work on the same base. Off by default. Acceptance, merging and closure remain separate actions.
+- `series report` separates occupied paths from dependencies and collects questions offline. `series status` checks branches against `origin`. `series take` verifies the snapshot, cap, deadline and contributor attestations.
+
 ## 1.1.1 — 2026-12-27
 
 - The English and Russian guides now show how to preview setup and resume a task in a new chat. The skill separates single tasks, bounded batches and recovery.

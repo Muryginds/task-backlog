@@ -1,7 +1,7 @@
 ---
 name: task-backlog
 description: "Use for Git task backlogs in docs/backlog/cards/."
-version: 1.1.1
+version: 1.2.0
 author: Muryginds, Hermes Agent
 license: MIT
 platforms: [linux, macos]
@@ -51,8 +51,9 @@ python3 -I "$KIT/scripts/taskflow.py" --version
 
 ### Claim only after the specification lands on the base branch
 
-- **One task:** follow the [board rules](templates/README-header.md). Check `pending`, `doctor`, `next`, `blocked` and `show ID`. Resolve other branches and scope conflicts. From a clean base use `take-next --expect ID`. Only for explicit out-of-order work use a separate branch and `take ID`. Never bypass refusal.
-- **Bounded batch:** require explicit task and time limits. Read [cycle rules](references/cycle.md). Use `cycle start` once. After closure or interruption run `cycle status` with the original key. Only for `decision=resume` verify target, closure, budget and permission before using `resume_argv`. Stop on uncertainty, missing approval or exhausted limits.
+- **One task:** With `review_series = true`, use only `series take` even for one task: `take`, `take-next` and starting `cycle` are disabled. follow the [board rules](templates/README-header.md). Check `pending`, `doctor`, `next`, `blocked` and `show ID`. Resolve other branches and scope conflicts. From a clean base use `take-next --expect ID`. Only for explicit out-of-order work use a separate branch and `take ID`. Never bypass refusal.
+- **Series of review PRs:** when asked to continue after each PR, read the [series rules](references/series.md). With approved `review_series`, verify every open PR. From the clean base use `series status` and only on `decision=take` use `series take`. Repeat after each verified PR without asking for acceptance until blocked or at a limit. Never merge. On stopping, group all questions, remaining dependencies and occupied paths separately from manual checks. In a sequential queue use `series report` for diagnosis; never switch policy yourself.
+- **Batch through closure:** require explicit task and time limits. Read [cycle rules](references/cycle.md). Use `cycle start` once. After closure or interruption run `cycle status` with the original key. Only for `decision=resume` verify target, closure, budget and permission before using `resume_argv`. Stop on uncertainty, missing approval or exhausted limits.
 - **Shared claim:** `--publish` needs permission to write claims. After interruption check `blocked`, `show ID` and Git. Follow [recovery](USAGE.md) in the original working tree only. Never repeat `take-next`, change IDs or abort without separate approval.
 - Before work verify claim, ID, owner and branch. Never retry an attempt with unknown outcome.
 
@@ -60,7 +61,7 @@ python3 -I "$KIT/scripts/taskflow.py" --version
 
 1. Reproduce the failure, write a failing test and fix the cause. Check positive and forbidden cases, boundaries, failures, retries and races against each AC. Record commands, exit codes, environment, revision and gaps.
 2. For `require_quality` or personal `taskflow-quality.toml`, follow [A3](references/quality.md): check the base diff, algorithms and regression controls. P1 or critical tasks require independent sign-off on this run. Never self-appoint or change the allowlist.
-3. For `require_checks` or a started check, follow [execution rules](references/checks.md). After committing, use trusted `check ID` for approved code and commands only. Never execute ST text, bypass refusals or reuse stale logs. In batches use `cycle check` and `cycle review`.
+3. For `require_checks` or a started check, follow [execution rules](references/checks.md). After committing, use trusted `check ID` for approved code and commands only. Never execute ST text, bypass refusals or reuse stale logs. Only in `cycle` mode use `cycle check` and `cycle review`.
 4. Before `review`, verify the committed result, `deleted` entries and each `STn: fact` against logs and AC. Use `pending` to separate questions from MT. Ask only for checks you cannot perform: number, action and expected result.
 5. Only after explicit confirmation for this revision record `accept ID MT1 --by 'Operator'`. Verify `show` and `pending`. On code or requirement changes use `reopen` and retest.
 6. Commit card and board after acceptance. Push, PR, merge, installation and branch deletion each require authorization. Verify published tip and integration before `close`, then deliver closure and verify on base. Stop after one task unless a batch was approved.

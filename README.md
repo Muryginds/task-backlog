@@ -14,6 +14,10 @@ In a new chat, point Hermes to the repository and branch and ask:
 
 > Continue T-01. What passed, and what do I still need to check?
 
+With a [review series](references/series.md), the agent can pick up independent tasks while earlier PRs wait for your review. For example:
+
+> Prepare up to three PRs in one hour. After each PR, move on to the next independent task. Don’t merge anything. If the queue is blocked, give me one list of questions.
+
 ## Try it in your repository
 
 From the project root, set `KIT` to the full path of a trusted copy of this skill. Preview the files without creating them:

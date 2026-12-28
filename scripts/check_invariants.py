@@ -104,7 +104,24 @@ def walk(seed):
     return tuple(sorted(counts.items()))
 
 
+def series_matrix():
+    count = 0
+    for used, maximum, now, options in itertools.product(range(4), (1, 2, 3), (9, 10, 11),
+                                                          ([], ['T-02'], ['T-02', 'T-01'])):
+        wanted = ('take', options[0]) if options else ('blocked', None)
+        if maximum <= used:
+            wanted = ('limit', None)
+        if not now < 10:
+            wanted = ('expired', None)
+        require(tf.series_decision(options, used, maximum, 10, now) == wanted,
+                'series', used, maximum, now, options)
+        count += 1
+    require(count == 108, 'incomplete series matrix')
+    print('series decisions:', count)
+
+
 if __name__=='__main__':
+    series_matrix()
     require(Path(tf.__file__).resolve()==Path(__file__).with_name('taskflow.py').resolve(),'wrong module')
     print(tf.__file__)
     path_checks()
