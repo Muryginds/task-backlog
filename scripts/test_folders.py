@@ -1,4 +1,5 @@
 """Card placement, migration and Git visibility."""
+import re
 import unittest
 import test_stable as base
 from test_stable import tf, A, B
@@ -9,6 +10,117 @@ class Folders(unittest.TestCase):
     setUp = base.Stable.setUp
     cli = base.Stable.cli
     commit = base.Stable.commit
+
+    def test_links_reject_before_write(self):
+        make_closed(self.r,A)
+        folder = self.r/tf.CARDS
+        for url in ('[gone](missing.md)', '`[code](T-01.md)`', '[bad](../bogus/../cards/T-01.md)',
+                    '[bad](../../../outside.md)', 'not a link](T-01.md)', '[escape](T-01.md%23x)',
+                    '[bad](T-01.md "title")', '[ambiguous][ref]', '[ref]: T-01.md',
+                    '`начало\n[code](T-01.md)\nконец`', '``начало\n[code](T-01.md)\nконец``'):
+            with self.subTest(url=url):
+                make(self.r,B,notes=url)
+                self.commit()
+                for args in [('--dry-run',), ()]:
+                    self.assertIn('ссылка',self.cli('organize','--links',*args,ok=False))
+                    self.assertFalse(self.git('status','--porcelain').strip())
+                    self.assertFalse((folder/'completed').exists())
+
+    def test_links_decode_rollback(self):
+        from unittest.mock import patch
+        make_closed(self.r,A)
+        self.commit()
+        original = tf.load_cards(self.r)
+        error = UnicodeDecodeError('utf-8',b'\xff',0,1,'bad filename')
+        with patch.object(tf,'load_cards',side_effect=[original,error]):
+            with self.assertRaises((UnicodeError,tf.CardError)):
+                tf.organize(self.r,False,True)
+        self.assertFalse(self.git('status','--porcelain').strip())
+
+    def test_links_archive(self):
+        folder = self.r/tf.CARDS
+        (self.r/'docs/qa').mkdir(parents=True,exist_ok=True)
+        (self.r/'docs/qa/check.md').write_text('# ok')
+        make_closed(self.r,A,notes='`one` [test](../../qa/check.md#ok) [other](T-02.md) `two`')
+        make(self.r,B,deps=A,notes='[closed](T-01.md#ok) [web](https://example.org)')
+        self.commit()
+        old = folder/'T-01.md'
+        data = tf.set_fields(old.read_text(),dict(accepted_by='QA',revision=tf.revision(self.r,tf.read_card(old))))
+        stamp = tf.seal(tf.read_card(old,data.encode()))
+        old.write_text(tf.set_fields(data,dict(seal=stamp)))
+        self.cli('validate')
+        accepted = tf.set_fields(old.read_text(),dict(status='принята',closed='—'))
+        closed = old.read_text()
+        old.write_text(accepted)
+        self.commit()
+        old.write_text(closed)
+        self.commit()
+        base_sha = self.git('rev-parse','HEAD').strip()
+        self.cli('organize','--links','--dry-run')
+        self.assertFalse(self.git('status','--porcelain').strip())
+        self.cli('organize','--links')
+        moved = folder/'completed/2001-12/T-01.md'
+        good = moved.read_text()
+        self.assertIn('[test](../../../../qa/check.md#ok) [other](../../planned/T-02.md)',good)
+        self.assertIn('[closed](../completed/2001-12/T-01.md#ok) [web](https://example.org)',(folder/'planned/T-02.md').read_text())
+        self.assertEqual(tf.meta_of(tf.read_card(moved))['seal'],stamp)
+        cards = tf.load_cards(self.r)
+        self.assertEqual(tf.missing_in_base(self.r,cards,cards[B]),[])
+        self.cli('validate')
+        self.git('add','-A')
+        self.cli('validate','--index')
+        self.git('commit','-qm','move')
+        self.cli('validate','--base',base_sha)
+        self.assertIn('0',self.cli('organize','--links'))
+        moved.write_text(self.git('show',base_sha+':'+str(tf.CARDS/'T-01.md'))+'\n')
+        self.assertIn('после review',self.cli('validate',ok=False))
+        for before,after in [('#ok','#no'),('test','other'),('check.md','wrong.md'),('T-02.md','T-03.md'),('лог серии','ложь')]:
+            moved.write_text(good.replace(before,after))
+            self.assertIn('после review',self.cli('validate',ok=False))
+            self.git('add','-A')
+            self.assertIn('после review',self.cli('validate','--index',ok=False))
+        moved.write_text(good)
+
+    def test_links_close_reopen(self):
+        folder = self.r/tf.CARDS
+        make_closed(self.r,A,files='a.txt',notes='[other](../cards/T-02.md#anchor)')
+        make_closed(self.r,B,files='b.txt',notes='[first](T-01.md)')
+        (self.r/'a.txt').write_text('v1')
+        (self.r/'b.txt').write_text('v1')
+        self.commit()
+        for cid in (A,B):
+            path = folder/(cid+'.md')
+            changes = dict(accepted_by='QA',revision=tf.revision(self.r,tf.read_card(path)))
+            if cid == B:
+                changes.update(status='принята',closed='—')
+            data = tf.set_fields(path.read_text(),changes)
+            path.write_text(tf.set_fields(data,dict(seal=tf.seal(tf.read_card(path,data.encode())))))
+        self.commit()
+        (self.r/'a.txt').write_text('v2')
+        self.commit()
+        self.cli('organize','--links')
+        self.assertTrue(tf.same_closure(self.r,tf.load_cards(self.r)[A],'HEAD'))
+        self.commit()
+        (self.r/'a.txt').write_text('v3')
+        self.commit()
+        self.cli('validate')
+        base_sha = self.git('rev-parse','HEAD').strip()
+        self.cli('close',B)
+        self.cli('validate')
+        self.git('add','-A')
+        self.cli('validate','--index')
+        self.commit()
+        self.cli('validate','--base',base_sha)
+        self.cli('validate')
+        cards = tf.load_cards(self.r)
+        url = re.search(r'\]\(([^#]+)#anchor',cards[A]['body'])[1]
+        self.assertEqual((cards[A]['path'].parent / url).resolve(),cards[B]['path'])
+        self.cli('reopen',B,'--reason','test')
+        self.git('add','-A')
+        self.cli('validate','--index')
+        self.commit()
+        self.cli('validate')
+        self.assertIn('../../planned/T-02.md#anchor',cards[A]['path'].read_text())
 
     def test_clock_board(self):
         import itertools

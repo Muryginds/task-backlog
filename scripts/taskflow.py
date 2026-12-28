@@ -20,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 BACKLOG = Path("docs/backlog")
 CARDS = BACKLOG / "cards"
@@ -237,7 +237,9 @@ def main(argv=None, root=None):
             part.add_argument('--attempt',required=True)
         if op=='review':
             part.add_argument('--pr',default='—')
-    sub.add_parser('organize', help='разложить карточки по статусу').add_argument('--dry-run', action='store_true')
+    org = sub.add_parser('organize', help='разложить карточки по статусу')
+    org.add_argument('--dry-run', action='store_true')
+    org.add_argument('--links', action='store_true', help='перенести простые ссылки из плоской очереди Git')
     sub.add_parser("next", help="что взять сейчас")
     validate = sub.add_parser("validate", help="проверить карточки")
     mode = validate.add_mutually_exclusive_group()
@@ -275,7 +277,7 @@ def dispatch(root, args):
     if args.cmd in VIEWS:
         return inspect_queue(root,args)
     if args.cmd == 'organize':
-        return organize(root, args.dry_run)
+        return organize(root, args.dry_run, args.links)
     if args.cmd == "new":
         return cmd_new(root, args)
     if args.cmd == "validate":
@@ -511,7 +513,116 @@ def card_paths(folder, level='root'):
             yield path
 
 
-def organize(root, dry):
+def rebase_links(raw, dest, locations, tracked, parent=CARDS):
+    """Only flat, unambiguous inline file links. Never rewrite the contract text."""
+    def fail(url):
+        raise CardError(f'{dest.name}: неоднозначная или недоступная ссылка: {url}')
+
+    def replace(m):
+        url = m[1]
+        if url.startswith(('https://', 'http://', 'mailto:', '#')):
+            return m[0]
+        path, marker, fragment = url.partition('#')
+        if not re.fullmatch(r'(?:\.\./)*[\w-][\w.-]*(?:/[\w-][\w.-]*)*', path):
+            fail(url)
+        old = Path(os.path.normpath(parent / path))
+        if '..' in old.parts or old not in tracked:
+            fail(url)
+        if CARDS in old.parents and old.name in locations:
+            target = locations[old.name]
+        elif CARDS not in old.parents:
+            target = old
+        else:
+            fail(url)
+        return '](' + os.path.relpath(target, dest.parent) + marker + fragment + ')'
+
+    text = raw.decode('utf-8')
+    header = re.match(r'\A\ufeff?---\r?\n.*?\n---\r?\n', text, re.S)
+    if not header:
+        fail('frontmatter')
+    lines = text[header.end():].splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if re.search(r'^\s*(?:```|~~~|\[[^]]+\]:)|\]\[|<a\s|<img\s', line, re.I):
+            fail(line.strip())
+        if '``' in line or '\\`' in line or line.count('`') % 2:
+            fail(line.strip())
+        if '](' not in line:
+            continue
+        pattern = r'\]\(([^()\s]+)\)'
+        if (len(re.findall(pattern,line)) != line.count('](') or
+                len(re.findall(r'(?<!\\)\[[^\[\]\\]*\]\(',line)) != line.count('](') or
+                any('](' in part for part in line.split('`')[1::2]) or
+                line.startswith(('    ','\t'))):
+            fail(line.strip())
+        lines[i] = re.sub(pattern, replace, line)
+    return (text[:header.end()] + ''.join(lines)).encode('utf-8')
+
+
+def link_files(root, ref):
+    try:
+        entries = checked(root, 'ls-tree', '-rz', ref).split('\0')
+    except UnicodeError as error:
+        raise CardError('имя файла Git не в UTF-8: перенос ссылок остановлен') from error
+    return {Path(row.partition('\t')[2]) for row in entries if row.startswith(('100644 ', '100755 '))}
+
+
+def link_proofs(root, cards, history):
+    # The first signed Git version fixes the reference directory. In particular
+    # reverting just the body to flat bytes must not revive the original seal.
+    locations = {c['path'].name: c['path'].relative_to(root) for c in cards.values()}
+    files = {}
+    for card in cards.values():
+        card.pop('link_source', None)
+        card.pop('link_required', None)
+        stamp = meta_of(card).get('seal')
+        if 'error' in card or not re.fullmatch('[a-f0-9]{64}', str(stamp)) or '](' not in card['body']:
+            continue
+        dest = locations[card['path'].name]
+        if dest.parent == CARDS:
+            continue
+        refs = checked(history,'log','--first-parent','--diff-merges=first-parent','--no-renames',
+                   '--diff-filter=AM','--format=%H','--no-patch','-S'+stamp,'HEAD','--',
+                   str(CARDS / dest.name),str(CARDS / 'planned' / dest.name),str(dest))
+        for ref in reversed(refs.splitlines()):
+            if ref not in files:
+                files[ref] = link_files(history,ref)
+            names = [p for p in files[ref] if CARDS in p.parents and p.name == dest.name]
+            if len(names) != 1:
+                continue
+            old = names[0]
+            src = subprocess.run(['git','cat-file','blob',ref+':'+str(old)],cwd=history,capture_output=True)
+            if src.returncode:
+                continue
+            original = read_card(card['path'],src.stdout)
+            if 'error' in original or meta_of(original).get('seal') != stamp or seal(original) != stamp:
+                continue
+            card['link_required'] = True
+            try:
+                projected = rebase_links(src.stdout,dest,locations,files[ref],old.parent)
+            except CardError:
+                if old == dest:
+                    card.pop('link_required')
+                break
+            view = read_card(card['path'],projected)
+            # Keep the existing rules for status and the independent closure clock.
+            if view.get('body') == card['body'] and seal(dict(card,body=original['body'])) == stamp:
+                card['link_source'] = original
+                card['link_origin'] = (old.parent, files[ref])
+                card['link_projection'] = card['raw']
+            break
+
+
+def valid_seal(card):
+    stamp = meta_of(card).get('seal')
+    if not card.get('link_required'):
+        return stamp == seal(card)
+    original = card.get('link_source')
+    return bool(original and seal(dict(card,body=original['body'])) == stamp
+                and card['raw'] == card.get('link_projection')
+                and read_card(card['path'],card['raw']).get('body') == card['body'])
+
+
+def organize(root, dry, links=False):
     cards = load_cards(root)
     errors = validate_all(cards)
     if errors:
@@ -530,16 +641,31 @@ def organize(root, dry):
             if target.exists() or target.is_symlink():
                 raise CardError(f'уже существует {target}')
             moves.append((source, target, card['raw']))
+    projected = {}
+    if links and moves:
+        if any(old.parent != root/CARDS for old, _, _ in moves) or len(moves) != len(cards):
+            raise CardError('--links: требуется плоская очередь')
+        head = checked(root, 'rev-parse', '--verify', 'HEAD')
+        locations = {old.name: new.relative_to(root) for old,new,_ in moves}
+        committed_queue(root,cards,head)
+        tracked = link_files(root,head)
+        for old,new,raw in moves:
+            projected[old] = rebase_links(raw,new.relative_to(root),locations,tracked)
     done = []
     try:
         for old, new, data in moves:
             print(f'{rel(old,root)} → {rel(new,root)}')
             if not dry:
-                relocate(root, old, new, data, data)
-                done.append((old, new, data))
-    except (OSError, CardError):
-        for old, new, data in reversed(done):
-            relocate(root, new, old, data, data)
+                after = projected.get(old, data)
+                relocate(root, old, new, data, after)
+                done.append((old, new, data, after))
+        if links and done:
+            errors = validate_all(load_cards(root))
+            if errors:
+                raise CardError(errors[0])
+    except (OSError, CardError, UnicodeError):
+        for old, new, data, after in reversed(done):
+            relocate(root, new, old, after, data)
         raise
     print('План:' if dry else 'Перенесено:', len(moves))
     return 0
@@ -572,7 +698,7 @@ def prepare_folder(root, path):
         current.mkdir(exist_ok=True)
 
 
-def load_cards(root):
+def load_cards(root, *, history=None):
     """Backlog: ID → карточка (первый файл с таким ID). `_*.md` — заготовки, пропускаются."""
     folder = root / CARDS
     if not folder.is_dir():
@@ -594,6 +720,7 @@ def load_cards(root):
             cards.errors.append("%s: ID уже занят файлом %s" % (cid, cards[cid]["path"].name))
             continue
         cards[cid] = card
+    link_proofs(root, cards, history or root)
     return cards
 
 
@@ -775,7 +902,7 @@ def validate_card(cards, cid, card):
         if not has_text(secs["Доказательства"]):
             bad("`%s` требует непустой `## Доказательства`" % status)
     if status in ('на проверке', 'принята', 'закрыта') and (meta.get('format') == '1' or filled(meta.get('seal')) or status == 'принята'):
-        if meta.get('seal') != seal(card) or not filled(meta.get('revision')):
+        if not valid_seal(card) or not filled(meta.get('revision')):
             bad('после review изменились условия или доказательства; выполните reopen')
         if status != 'на проверке' and not filled(meta.get('accepted_by')):
             bad('нужна явная приёмка accept')
@@ -979,7 +1106,29 @@ def same_closure(root, card, ref):
     if old.returncode:
         return False
     previous = read_card(card['path'], old.stdout)
-    return meta_of(previous) == meta_of(card) and previous.get('body') == card['body']
+    if meta_of(previous) != meta_of(card):
+        return False
+    if 'link_source' not in card:
+        return previous.get('body') == card['body']
+    if not valid_seal(card):
+        return False
+    # A linked card may have moved again since this closure. Verify the
+    # previous text against its own tree, not the current link destinations.
+    locations = {}
+    for path in link_files(root, ref):
+        if CARDS not in path.parents or path.suffix != '.md':
+            continue
+        if path.name in locations:
+            return False
+        locations[path.name] = path
+    parent, tracked = card['link_origin']
+    if Path(name).parent == parent == CARDS:
+        return previous.get('body') == card['link_source']['body']
+    try:
+        raw = rebase_links(card['link_source']['raw'], Path(name), locations, tracked, parent)
+    except CardError:
+        return False
+    return previous.get('body') == read_card(card['path'], raw).get('body')
 
 
 def check_closure_clock(root, card, ref):
@@ -1029,8 +1178,8 @@ def closure_error(root, card, ref, base=None):
     return None
 
 
-def cmd_validate(root, ids, *, base=None, snapshot=False):
-    cards = load_cards(root)
+def cmd_validate(root, ids, *, base=None, snapshot=False, loaded=None):
+    cards = load_cards(root) if loaded is None else loaded
     errs = validate_all(cards)
     head = None if snapshot else git(root,'rev-parse','--verify','HEAD')
     if base is not None:
@@ -2649,7 +2798,7 @@ def reset_checks(text, card):
 
 def accept(root, card, text, args, changes):
     meta = meta_of(card)
-    if meta.get('seal') != seal(card) or meta.get('revision') != revision(root, card):
+    if not valid_seal(card) or meta.get('revision') != revision(root, card):
         raise CardError('другая версия результата; выполните reopen')
     if not re.fullmatch(r'[^,—\n\r]+', args.by) or not args.by.isprintable() or not any(c.isalnum() for c in args.by):
         raise CardError('нужна подпись оператора')
@@ -2681,6 +2830,29 @@ def integrated(root, card, base):
         raise CardError(f'принятая карточка ещё не в основной ветке {base}; обновите её')
     if any(revision(root, card, r) != meta_of(card).get('revision') for r in (ref,'HEAD')):
         raise CardError('основная ветка или локальная версия отличается от проверенной')
+
+
+def transition_links(root, cards, cid, target):
+    # Recompute inbound and outbound paths in memory; validate before any write.
+    current = {c['path'].name: c['path'].relative_to(root) for c in cards.values()}
+    locations = dict(current)
+    locations[target.name] = target.relative_to(root)
+    tracked = link_files(root, 'HEAD') | set(current.values())
+    edits = []
+    for key, item in list(cards.items()):
+        path = item['path']
+        dest = locations[path.name]
+        raw = item['raw']
+        if '](' in item['body'] and (key == cid or target.name in item['body']):
+            raw = rebase_links(raw,dest,locations,tracked,path.relative_to(root).parent)
+        if key == cid or raw != item['raw']:
+            if key != cid and checked(root,'status','--porcelain','--',str(path)):
+                raise CardError(f'есть локальные изменения входящей ссылки: {path.name}')
+            cards[key] = read_card(root / dest,raw)
+            if key != cid:
+                edits.append((path,item['raw'],raw))
+    link_proofs(root,cards,root)
+    return edits
 
 
 def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=None, cycle=None):
@@ -2810,6 +2982,11 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
         sys.exit("taskflow: %s" % e)
     raw = encode_like(new, before)
     cards[cid] = read_card(path, raw)
+    target = root / card_location(cards[cid]) if cmd in ('close','reopen') else path
+    edits = []
+    if path != target and any('](' in c['body'] for c in cards.values()):
+        edits = transition_links(root,cards,cid,target)
+        raw = cards[cid]['raw']
     errs = validate_all(cards)
     if errs:
         print("taskflow: `%s` не выполнен — карточка не проходит проверку для `%s`:" % (cmd, to))
@@ -2835,18 +3012,26 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
             if changes.get('checked_run')!=cycle.run['current']['receipt']:
                 raise CardError('cycle: изменилась квитанция review')
             cycle.budget()
-        target = root / card_location(cards[cid]) if cmd in ('close','reopen') else path
         if path == target:
             atomic(path, raw, before)
         else:
-            relocate(root, path, target, before, raw)
+            done = []
+            try:
+                for other, old_data, data in edits:
+                    atomic(other, data, old_data)
+                    done.append((other, old_data, data))
+                relocate(root, path, target, before, raw)
+            except (OSError, CardError, SystemExit):
+                for other, old_data, data in reversed(done):
+                    atomic(other, old_data, data)
+                raise
             cards[cid]['path'] = target
     extra = ", ".join("%s %s" % (k, changes[k]) for k in ("owner", "branch", "pr", "closed") if k in changes)
     print("taskflow: %s → `%s`%s" % (cid, to, "  (%s)" % extra if extra else ""))
     if cmd == 'accept' and to == 'на проверке':
         print('Сохраните частичное подтверждение; оставшиеся пункты: pending')
     else:
-        staged = [rel(cards[cid]['path'], root)]
+        staged = [rel(cards[cid]['path'], root)] + [rel(other,root) for other,_,_ in edits]
         if path != cards[cid]['path'] and git(root,'ls-files','--',rel(path, root)):
             staged.insert(0,rel(path,root))
         print(NEXT_STEP[cmd] % (' '.join(staged), cid))
@@ -2895,7 +3080,7 @@ def validate_index(root, ids):
         head = git(root,'rev-parse','--verify','HEAD')
         changed = set(fetch('diff', '--name-only', '--no-renames', '-z', head, tree,
                             '--', str(CARDS)).split(b'\0')) if head else set()
-        cards = load_cards(snapshot)
+        cards = load_cards(snapshot, history=root)
         for cid, card in cards.items():
             if ids and cid not in ids:
                 continue
@@ -2913,7 +3098,7 @@ def validate_index(root, ids):
                 continue
             if revision(root, card, tree) != expected:
                 raise CardError(f'{cid}: revision не совпадает с индексом; перепроверьте результат')
-        return cmd_validate(snapshot, ids, snapshot=True)
+        return cmd_validate(snapshot, ids, snapshot=True, loaded=cards)
 
 
 def upgrade_vendor(root, dry):
@@ -3231,11 +3416,23 @@ def missing_in_base(root,cards,card):
         ref = 'refs/heads/' + (cards.policy.get('base_branch') or base_branch(root))
         path = rel(required['path'],root)
         blob = git(root,'rev-parse','--verify',ref+':'+path)
+        projected = False
         if not blob and git(root,'rev-parse','--verify','-q',ref):
             previous = previous_card(root,ref,required)
             if previous in closure_paths(required):
                 blob = git(root,'rev-parse','--verify',ref+':'+previous)
-        if not blob or git(root,'hash-object','--',path)!=blob:
+                if previous == str(CARDS / required['path'].name) and 'link_source' in required:
+                    # Confirm the closed blob here, not the earlier acceptance with the same seal.
+                    old = subprocess.run(['git','cat-file','blob',ref+':'+previous],
+                                         cwd=root,capture_output=True)
+                    if not old.returncode and valid_seal(required):
+                        locations = {c['path'].name: c['path'].relative_to(root) for c in cards.values()}
+                        try:
+                            projected = (rebase_links(old.stdout,Path(path),locations,link_files(root,ref))
+                                         == required['raw'] == required['path'].read_bytes())
+                        except CardError:
+                            projected = False
+        if not blob or (not projected and git(root,'hash-object','--',path)!=blob):
             result.append(f'закрытие {dep} ещё не подтверждено в {ref}')
         else:
             error = closure_error(root,required,ref)
