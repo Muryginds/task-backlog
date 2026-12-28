@@ -288,7 +288,7 @@ class Fixes(unittest.TestCase):
         self.commit()
         for marker in ('first','second'):
             rewrite(self.r,A,{'## Заметки':'## Заметки<!-- '+marker+' -->'})
-            self.git('add','--',str(self.p))
+            self.git('add','--',str(tf.load_cards(self.r)[A]['path']))
             self.assertTrue(self.git('diff','--cached','--name-only'))
             self.cli('validate','--index')
             self.git('commit','-qm','archival comment')
@@ -302,7 +302,7 @@ class Fixes(unittest.TestCase):
         (self.r/'report.txt').write_text(self.git('show','close/T-01:report.txt'))
         rewrite(self.r,A,{'## Заметки':'## Заметки<!-- archive -->'})
         self.git('add','.')
-        card = tf.read_card(self.p)
+        card = tf.load_cards(self.r)[A]
         self.assertEqual(tf.revision(self.r,card,self.git('write-tree')),tf.meta_of(card)['revision'])
         self.assertIn('revision',self.cli('validate','--index',ok=False))
         self.git('-c','core.hooksPath=/dev/null','commit','-qm','archival comment')

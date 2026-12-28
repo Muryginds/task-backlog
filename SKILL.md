@@ -1,7 +1,7 @@
 ---
 name: task-backlog
 description: "Use for Git task backlogs in docs/backlog/cards/."
-version: 1.2.0
+version: 1.3.0
 author: Muryginds, Hermes Agent
 license: MIT
 platforms: [linux, macos]
@@ -40,6 +40,8 @@ python3 -I "$KIT/scripts/taskflow.py" --version
 - In shared mode `next`, `blocked`, `doctor`, `resume`, `handoff` and `board` may contact `origin`. If offline or prohibited, stick to local checks and report that claims are unverified.
 
 ## Procedure
+
+Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `closed` date. Every other status, including accepted and cancelled, belongs in `cards/planned/<ID>.md`. `new`, `close` and `reopen` handle placement. Keep `_TEMPLATE.md` in `cards/`. For legacy flat queues, run `organize --dry-run` first. With permission, run `organize` on a clean base without concurrent changes. After any move, update direct links and custom tools, stage both sides of each move, and verify `validate --index` and the board. Do not copy cards or infer dates from commits.
 
 ### Resume or define
 

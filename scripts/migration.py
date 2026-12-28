@@ -212,7 +212,7 @@ def ci(root,indexes,retired):
             rel = page.relative_to(root).as_posix()
             tf.guard(page)
             doc = visible_markdown(page.read_text(encoding='utf-8-sig'))
-            if rel not in {str(tf.CARDS/(cid+'.md')) for cid in cards} and rel!=str(tf.TEMPLATE):
+            if rel not in {c['path'].relative_to(root).as_posix() for c in cards.values()} and rel!=str(tf.TEMPLATE):
                 modern = re.search(r'^id: *[A-Z][A-Z0-9]*-\d+\s*$',doc,re.M) and re.search(r'^status:',doc,re.M)
                 legacy = re.search(r'^Статус:',doc,re.M) and re.search(r'^(Нужны|Бронь):',doc,re.M)
                 require(not (modern or legacy),'вторая карточка: '+rel)

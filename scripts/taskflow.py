@@ -20,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 BACKLOG = Path("docs/backlog")
 CARDS = BACKLOG / "cards"
@@ -237,6 +237,7 @@ def main(argv=None, root=None):
             part.add_argument('--attempt',required=True)
         if op=='review':
             part.add_argument('--pr',default='—')
+    sub.add_parser('organize', help='разложить карточки по статусу').add_argument('--dry-run', action='store_true')
     sub.add_parser("next", help="что взять сейчас")
     validate = sub.add_parser("validate", help="проверить карточки")
     mode = validate.add_mutually_exclusive_group()
@@ -273,6 +274,8 @@ def dispatch(root, args):
         return cmd_check(root,args.id)
     if args.cmd in VIEWS:
         return inspect_queue(root,args)
+    if args.cmd == 'organize':
+        return organize(root, args.dry_run)
     if args.cmd == "new":
         return cmd_new(root, args)
     if args.cmd == "validate":
@@ -482,6 +485,93 @@ def read_card(path, raw=None):
     return {"raw": raw, "meta": meta, "body": body, "secs": sections(body), "path": path}
 
 
+def card_location(card):
+    if status_of(card) == 'закрыта':
+        value = meta_of(card).get('closed')
+        if not isinstance(value, str) or datetime.date.fromisoformat(value).isoformat() != value:
+            raise CardError(f'{cid_of(card)}: требуется closed YYYY-MM-DD')
+        return CARDS / 'completed' / value[:7] / card['path'].name
+    return CARDS / 'planned' / card['path'].name
+
+
+def card_paths(folder, level='root'):
+    guard(folder)
+    for path in sorted(folder.iterdir()):
+        guard(path)
+        if path.is_dir():
+            if level == 'root' and path.name in ('planned','completed'):
+                yield from card_paths(path, path.name)
+            elif level == 'completed' and re.fullmatch(r'[0-9]{4}-(0[1-9]|1[0-2])',path.name) and not path.name.startswith('0000'):
+                yield from card_paths(path, 'month')
+            else:
+                raise CardError(f'неподдерживаемая папка карточек: {path}')
+        elif path.suffix == '.md' and not path.name.startswith('_'):
+            if not path.is_file():
+                raise CardError(f'необычный файл: {path}')
+            yield path
+
+
+def organize(root, dry):
+    cards = load_cards(root)
+    errors = validate_all(cards)
+    if errors:
+        return report(errors)
+    moves = []
+    for card in cards.values():
+        source = card['path']
+        target = root / card_location(card)
+        if source != target:
+            parent = root / CARDS
+            for part in target.parent.relative_to(parent).parts:
+                parent = parent / part
+                guard(parent)
+                if parent.exists() and not parent.is_dir():
+                    raise CardError(f'не каталог: {parent}')
+            if target.exists() or target.is_symlink():
+                raise CardError(f'уже существует {target}')
+            moves.append((source, target, card['raw']))
+    done = []
+    try:
+        for old, new, data in moves:
+            print(f'{rel(old,root)} → {rel(new,root)}')
+            if not dry:
+                relocate(root, old, new, data, data)
+                done.append((old, new, data))
+    except (OSError, CardError):
+        for old, new, data in reversed(done):
+            relocate(root, new, old, data, data)
+        raise
+    print('План:' if dry else 'Перенесено:', len(moves))
+    return 0
+
+
+def relocate(root, old, target, before, raw):
+    prepare_folder(root, target)
+    guard(old)
+    mode = stat.S_IMODE(old.stat().st_mode)
+    if old.read_bytes() != before:
+        raise CardError(f'{old} изменён другим автором')
+    atomic(target, raw, mode=mode)
+    try:
+        guard(old)
+        if old.read_bytes() != before:
+            raise CardError(f'{old} изменён другим автором')
+        old.unlink()
+    except (OSError, CardError):
+        guard(target)
+        if target.read_bytes() == raw:
+            target.unlink()
+        raise
+
+
+def prepare_folder(root, path):
+    current = root
+    for part in path.parent.relative_to(root).parts:
+        current = current / part
+        guard(current)
+        current.mkdir(exist_ok=True)
+
+
 def load_cards(root):
     """Backlog: ID → карточка (первый файл с таким ID). `_*.md` — заготовки, пропускаются."""
     folder = root / CARDS
@@ -489,10 +579,16 @@ def load_cards(root):
         sys.exit("taskflow: нет %s/ в %s — выполните `init` из корня проекта" % (CARDS, root))
     cards = Backlog()
     cards.policy = policy(root)
-    for path in sorted(folder.glob("*.md")):
-        if path.stem.startswith("_"):
-            continue
+    for path in card_paths(folder):
         card = read_card(path)
+        if path.parent != folder and 'error' not in card:
+            try:
+                expected = card_location(card)
+            except (ValueError, CardError):
+                cards.errors.append(f'{path.stem}: неверная дата closed')
+            else:
+                if path != root / expected:
+                    cards.errors.append(f'{path.stem}: ожидается {expected}')
         cid = str(card.get("meta", {}).get("id") or path.stem)
         if cid in cards:
             cards.errors.append("%s: ID уже занят файлом %s" % (cid, cards[cid]["path"].name))
@@ -859,13 +955,19 @@ def mentions(errs, ids):
     return [e for e in errs if any(p.search(e) for p in pats)]
 
 
+def closure_paths(card):
+    return (str(card_location(card)), str(CARDS / card['path'].name))
+
+
 def same_closure(root, card, ref):
     """A comment-only change is not a new acceptance or closure."""
     if status_of(card) != 'закрыта':
         return False
-    name = str(CARDS / card['path'].name)
-    old = subprocess.run(['git', 'cat-file', 'blob', ref + ':' + name],
-                         cwd=root, capture_output=True)
+    for name in closure_paths(card):
+        old = subprocess.run(['git', 'cat-file', 'blob', ref + ':' + name],
+                             cwd=root, capture_output=True)
+        if not old.returncode:
+            break
     if old.returncode:
         return False
     previous = read_card(card['path'], old.stdout)
@@ -877,7 +979,7 @@ def closure_error(root, card, ref, base=None):
     expected = meta_of(card).get('revision')
     if status_of(card) != 'закрыта' or not filled(expected):
         return None
-    path = str(CARDS / card['path'].name)
+    paths = closure_paths(card)
     cid = cid_of(card)
     if base and not same_closure(root,card,base):
         # CI compares the actual candidate, including commits after the close.
@@ -886,7 +988,7 @@ def closure_error(root, card, ref, base=None):
         # Walk past archival comments, always on the integrating side of merges.
         while True:
             tree = git(root,'log','-1','--first-parent','--diff-merges=first-parent',
-                       '--no-renames','--format=%H','--no-patch',ref,'--',path)
+                       '--no-renames','--format=%H','--no-patch',ref,'--',*paths)
             if not tree:
                 return f'{cid}: не удалось проверить историю закрытия'
             ref = tree + '^1'
@@ -960,7 +1062,7 @@ def committed_queue(root, cards, tip):
             continue
         info, name = row.split('\t', 1)
         path = Path(name)
-        if path == CONFIG or (path.parent == CARDS and path.suffix == '.md' and not path.name.startswith('_')):
+        if path == CONFIG or (CARDS in path.parents and path.suffix == '.md' and not path.name.startswith('_')):
             mode, kind, oid = info.split()
             if mode not in ('100644','100755') or kind != 'blob':
                 raise CardError(f'необычный файл в HEAD: {name}')
@@ -1004,7 +1106,7 @@ def local_start(root, cards, base, tip, own=None):
         # cards changed against the base; a retained released branch is OK.
         changed = checked(root,'diff','--no-renames','--name-only','-z',tip,ref,'--',str(CARDS))
         for path in changed.split('\0'):
-            if Path(path).parent!=CARDS or not path.endswith('.md') or Path(path).name.startswith('_'):
+            if CARDS not in Path(path).parents or not path.endswith('.md') or Path(path).name.startswith('_'):
                 continue
             data = git(root,'show',ref+':'+path)
             if data is None:
@@ -1614,7 +1716,7 @@ def series_reviews(root, cards, args, base, local, live):
             changed = checked(root, 'diff', '--name-only', '--no-renames', '-z', tip, oid, '--', str(CARDS))
             for path in changed.split('\0'):
                 p = Path(path)
-                if p.parent != CARDS or p.suffix != '.md' or p.name.startswith('_'):
+                if CARDS not in p.parents or p.suffix != '.md' or p.name.startswith('_'):
                     continue
                 if not checked(root, 'ls-tree', oid, '--', ':(literal)' + path):
                     continue
@@ -2552,7 +2654,7 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
         sys.exit("taskflow: нет карточки `%s`" % cid)
     card = cards[cid]
     pre = validate_all(cards)
-    if cmd == 'reopen' and 'error' not in card:
+    if cmd == 'reopen' and 'error' not in card and not cards.errors:
         # Allow recovery after the contract or evidence was edited.
         pre = [e for e in pre if not e.startswith(cid + ': ')]
     if pre:
@@ -2695,13 +2797,21 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
             if changes.get('checked_run')!=cycle.run['current']['receipt']:
                 raise CardError('cycle: изменилась квитанция review')
             cycle.budget()
-        atomic(path, raw, before)
+        target = root / card_location(cards[cid]) if cmd in ('close','reopen') else path
+        if path == target:
+            atomic(path, raw, before)
+        else:
+            relocate(root, path, target, before, raw)
+            cards[cid]['path'] = target
     extra = ", ".join("%s %s" % (k, changes[k]) for k in ("owner", "branch", "pr", "closed") if k in changes)
     print("taskflow: %s → `%s`%s" % (cid, to, "  (%s)" % extra if extra else ""))
     if cmd == 'accept' and to == 'на проверке':
         print('Сохраните частичное подтверждение; оставшиеся пункты: pending')
     else:
-        print(NEXT_STEP[cmd] % (rel(path, root), cid))
+        staged = [rel(cards[cid]['path'], root)]
+        if path != cards[cid]['path'] and git(root,'ls-files','--',rel(path, root)):
+            staged.insert(0,rel(path,root))
+        print(NEXT_STEP[cmd] % (' '.join(staged), cid))
     if shared and cmd in ('cancel','release','close'):
         print('После сверки и по разрешению снимите бронь: unreserve ' + cid + ' --publish')
     return 0
@@ -2737,7 +2847,7 @@ def validate_index(root, ids):
             fields, name = entry.split(b'\t', 1)
             mode, kind, oid = fields.split()
             path = Path(name.decode())
-            if path != CONFIG and path.parent != CARDS:
+            if path != CONFIG and (CARDS not in path.parents or '..' in path.parts):
                 raise CardError('вложенный путь в cards/ не поддерживается')
             if mode not in (b'100644', b'100755') or kind != b'blob':
                 raise CardError(f'необычный файл или конфликт в индексе: {path}')
@@ -3048,6 +3158,14 @@ def policy_conflict(root, cards):
     return None
 
 
+def previous_card(root, ref, card):
+    entries = checked(root,'ls-tree','-r','--name-only','-z',ref,'--',str(CARDS))
+    paths = [name for name in entries.split('\0') if Path(name).name == card['path'].name]
+    if len(paths) > 1:
+        raise CardError(f'{cid_of(card)}: дубликат в {ref}')
+    return paths[0] if paths else None
+
+
 def missing_in_base(root,cards,card):
     result = []
     base_ref = 'refs/heads/' + (cards.policy.get('base_branch') or base_branch(root))
@@ -3056,6 +3174,11 @@ def missing_in_base(root,cards,card):
         if git(root,'merge-base','--is-ancestor',base_ref,'HEAD') is None:
             result.append(f'обновите ветку от базы {base_ref}')
         contents = git(root,'show',base_ref+':'+rel(card['path'],root))
+        if contents is None:
+            # Moving a card must not turn it into a new ID with different scope.
+            previous = previous_card(root,base_ref,card)
+            if previous:
+                contents = checked(root,'show',base_ref+':'+previous)
         if contents is not None:
             original = read_card(card['path'],contents.encode())
             if ('error' in original or deps_of(original)!=deps_of(card) or
@@ -3068,6 +3191,10 @@ def missing_in_base(root,cards,card):
         ref = 'refs/heads/' + (cards.policy.get('base_branch') or base_branch(root))
         path = rel(required['path'],root)
         blob = git(root,'rev-parse','--verify',ref+':'+path)
+        if not blob and git(root,'rev-parse','--verify','-q',ref):
+            previous = previous_card(root,ref,required)
+            if previous in closure_paths(required):
+                blob = git(root,'rev-parse','--verify',ref+':'+previous)
         if not blob or git(root,'hash-object','--',path)!=blob:
             result.append(f'закрытие {dep} ещё не подтверждено в {ref}')
         else:
@@ -3104,7 +3231,7 @@ def inspect_queue(root,args):
     if hasattr(args,'id') and args.id not in cards:
         raise CardError('нет такой карточки')
     if cmd == 'history':
-        log = git(root,'log','--format=%h %as %s','--',str(CARDS/(args.id+'.md')))
+        log = git(root,'log','--format=%h %as %s','--',str(CARDS/(args.id+'.md')), ':(glob)'+str(CARDS/'**'/(args.id+'.md')))
         if log is None:
             raise CardError('история Git недоступна')
         print(log or 'Ещё нет коммитов')
@@ -3283,7 +3410,7 @@ def cmd_new(root, args):
     cid = "%s-%02d" % (prefix, max(nums, default=0) + 1)
     if cid in cards or not ID_RE.match(cid):
         sys.exit("taskflow: для префикса %s нет свободного ID до %s-99" % (prefix, prefix))
-    path = root / CARDS / (cid + ".md")
+    path = root / CARDS / "planned" / (cid + ".md")
     project_template = root / TEMPLATE
     text = project_template.read_text(encoding="utf-8-sig") if project_template.is_file() else template("card.md")
     try:
@@ -3311,6 +3438,7 @@ def cmd_new(root, args):
     errors = validate_all(cards)
     if errors:
         return report(errors)
+    prepare_folder(root, path)
     atomic(path, text.encode())
     print("taskflow: заведена %s" % path)
     print(f'Черновик: заполните разделы → ready {cid}')

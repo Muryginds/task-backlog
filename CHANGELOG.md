@@ -2,6 +2,11 @@
 
 **English** | [Русский](CHANGELOG.ru.md)
 
+## 1.3.0 — 2026-12-28
+
+- Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `closed` date. Every other status, including accepted and cancelled, belongs in `cards/planned/<ID>.md`. `new`, `close` and `reopen` handle placement. Keep `_TEMPLATE.md` in `cards/`.
+- For legacy flat queues, run `organize --dry-run` first. With permission, run `organize` on a clean base without concurrent changes. After any move, update direct links and custom tools, stage both sides of each move, and verify `validate --index` and the board. Do not copy cards or infer dates from commits.
+
 ## 1.2.0 — 2026-12-28
 
 - [Review series](references/series.md): one contributor can move from a published PR to independent work on the same base. Off by default. Acceptance, merging and closure remain separate actions.

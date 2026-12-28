@@ -2,7 +2,7 @@
 
 Template: **English** | [Русский](https://github.com/Muryginds/task-backlog/blob/main/templates/README-header.ru.md)
 
-Each task lives in `cards/<ID>.md`. The `board` command updates the board between the markers. A dash (`—`) or a hint in an HTML comment is not a result. In `files`, use paths relative to the Git root without globs or `..`. Settings live in `config.toml`.
+Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `closed` date. Every other status, including accepted and cancelled, belongs in `cards/planned/<ID>.md`. `new`, `close` and `reopen` handle placement. Keep `_TEMPLATE.md` in `cards/`. The `board` command updates the board between the markers. A dash (`—`) or a hint in an HTML comment is not a result. In `files`, use paths relative to the Git root without globs or `..`. Settings live in `config.toml`.
 
 ## Task lifecycle
 

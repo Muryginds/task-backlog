@@ -77,6 +77,8 @@ def make(root, cid, **overrides):
     """Записать карточку root/docs/backlog/cards/<cid>.md; overrides — поля frontmatter и тексты разделов."""
     values = {k: overrides.pop(k, v) for k, v in DEFAULTS.items()}
     folder = root / taskflow.CARDS
+    if (folder / "planned").is_dir() and values["status"] != "закрыта":
+        folder = folder / "planned"
     folder.mkdir(parents=True, exist_ok=True)
     text = CARD.format(id=cid, title=overrides.pop("title", "Задача " + cid), **values)
     (folder / (cid + ".md")).write_text(text, encoding="utf-8")
@@ -127,7 +129,7 @@ def git_repo(root):
 
 def rewrite(root, cid, replacements):
     """Заменить фрагменты текста карточки."""
-    path = root / taskflow.CARDS / (cid + ".md")
+    path = taskflow.load_cards(root)[cid]["path"]
     text = path.read_text(encoding="utf-8")
     for old, new in replacements.items():
         assert old in text, old
@@ -322,7 +324,7 @@ class Cards(unittest.TestCase):
         self.assertEqual(code, 0, out)
         code, out = run(self.root, "new", "--title", "Проверка")
         self.assertEqual(code, 0, out)
-        text = (self.root / taskflow.CARDS / "T-01.md").read_text(encoding="utf-8")
+        text = (self.root / taskflow.CARDS / "planned" / "T-01.md").read_text(encoding="utf-8")
         self.assertIn("<!-- Goal: describe one observable change", text)
         self.assertIn("/templates/card.ru.md)", text)
         ru = (taskflow.TEMPLATES / "card.ru.md").read_text(encoding="utf-8")
@@ -535,7 +537,7 @@ class Transitions(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
 
     def text(self, cid):
-        return (self.root / taskflow.CARDS / (cid + ".md")).read_text(encoding="utf-8")
+        return taskflow.load_cards(self.root)[cid]["path"].read_text(encoding="utf-8")
 
     def test_take_requires_closed_deps_and_sets_fields(self):
         make(self.root, "A-01")
@@ -688,7 +690,7 @@ class InitNew(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run(self.root, "new", "--title", "Ссылки", "--type", "Big Task")
         code, out = run(self.root, "new", "--title", "Ссылки", "--type", "infra")
-        text = (self.root / taskflow.CARDS / "T-01.md").read_text(encoding="utf-8")
+        text = (self.root / taskflow.CARDS / "planned" / "T-01.md").read_text(encoding="utf-8")
         self.assertIn("## Ссылки", text)
         self.assertIn("type: infra", text)
         self.assertEqual(code, 0)
@@ -701,15 +703,15 @@ class InitNew(unittest.TestCase):
         self.assertIn("не даёт frontmatter", exit_code(self.root, "new", "--title", "Проверка"))
         tpl.write_text("---\nid: {{id}}\nowner: {{who}}\n---\n# {{id}}\n", encoding="utf-8")
         self.assertIn("незаполненный плейсхолдер `{{who}}`", exit_code(self.root, "new", "--title", "Проверка"))
-        self.assertFalse((self.root / taskflow.CARDS / "T-01.md").exists())
+        self.assertFalse((self.root / taskflow.CARDS / "planned" / "T-01.md").exists())
         tpl.unlink()
         run(self.root, "init")
         self.assertIn("зависимость `NOPE-01` не найдена", exit_code(self.root, "new", "--title", "Проверка", "--depends", "NOPE-01"))
-        self.assertFalse((self.root / taskflow.CARDS / "T-01.md").exists())
+        self.assertFalse((self.root / taskflow.CARDS / "planned" / "T-01.md").exists())
         self.assertIn("без глобов", exit_code(self.root, "new", "--title", "Проверка", "--files", "src/*.py"))
         code, out = run(self.root, "new", "--title", "Рефакторинг {{zzz}}")
         self.assertEqual(code, 0, out)
-        self.assertIn("title: Рефакторинг {{zzz}}", (self.root / taskflow.CARDS / "T-01.md").read_text(encoding="utf-8"))
+        self.assertIn("title: Рефакторинг {{zzz}}", (self.root / taskflow.CARDS / "planned" / "T-01.md").read_text(encoding="utf-8"))
 
     def test_empty_backlog_commands(self):
         run(self.root, "init")
@@ -747,7 +749,7 @@ class InitNew(unittest.TestCase):
             self.assertIn(frag, out)
         code, out = run(self.root, "new", "--title", "Кнопка открытия", "--priority", "P1",
                         "--files", "./src//a.py, tests/test_a.py/", "--strict")
-        path = self.root / taskflow.CARDS / "T-01.md"
+        path = self.root / taskflow.CARDS / "planned" / "T-01.md"
         self.assertTrue(path.is_file())
         self.assertEqual(code, 1, "--strict: красный скелет даёт exit 1")
         text = path.read_text(encoding="utf-8")
@@ -763,7 +765,7 @@ class InitNew(unittest.TestCase):
         code, out = run(self.root, "validate", "T-01")
         self.assertEqual(code, 0, out)
         code, out = run(self.root, "new", "--title", "Вторая")
-        self.assertTrue((self.root / taskflow.CARDS / "T-02.md").is_file())
+        self.assertTrue((self.root / taskflow.CARDS / "planned" / "T-02.md").is_file())
         with self.assertRaises(SystemExit):
             run(self.root, "new", "--title", "Плохой префикс", "--prefix", "wn-1")
 

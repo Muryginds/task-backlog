@@ -1,7 +1,7 @@
 ---
 name: task-backlog
 description: "Веди очередь задач в Git по карточкам docs/backlog/cards/."
-version: 1.2.0
+version: 1.3.0
 author: Muryginds, Hermes Agent
 license: MIT
 platforms: [linux, macos]
@@ -40,6 +40,8 @@ python3 -I "$KIT/scripts/taskflow.py" --version
 - В общем режиме `next`, `blocked`, `doctor`, `resume`, `handoff` и `board` могут обращаться к `origin`. Без сети или разрешения на неё проверь только локальные данные. Отметь, что бронь не проверена.
 
 ## Порядок работы
+
+Только статус `закрыта` отправляет карточку в `cards/completed/YYYY-MM/<ID>.md` по дате `closed`. Все остальные, включая принятые и отменённые, хранятся в `cards/planned/<ID>.md`. Команды `new`, `close` и `reopen` выбирают путь автоматически. `_TEMPLATE.md` остаётся в `cards/`. Для старой плоской очереди сначала выполни `organize --dry-run`. С разрешения владельца запусти `organize` на чистой базе без параллельных изменений. После любого переноса обнови прямые ссылки и проектные утилиты, добавь в индекс оба пути и проверь `validate --index` и доску. Не дублируй карточки и не вычисляй дату по коммиту.
 
 ### Продолжение или постановка
 

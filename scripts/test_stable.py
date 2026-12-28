@@ -34,6 +34,8 @@ class Stable(unittest.TestCase):
         self.assertNotIn('Traceback', out)
         if ok is not None:
             self.assertEqual(p.returncode, 0 if ok else 1, out)
+        if args[0] == "new" and cwd is None and (self.r/tf.CARDS/"planned/T-01.md").exists():
+            self.p = self.r/tf.CARDS/"planned/T-01.md"
         return out
 
     def test_kit_version_matches_both_languages(self):
@@ -121,7 +123,7 @@ class Stable(unittest.TestCase):
     def test_id_100_and_literal_braces(self):
         make(self.r,'T-99')
         self.cli('new','--title','fix {{priority}}')
-        self.assertIn('title: fix {{priority}}', self.p.with_name('T-100.md').read_text())
+        self.assertIn('title: fix {{priority}}', (self.r/tf.CARDS/'planned/T-100.md').read_text())
     def test_init_preview_preserves_config_and_vendor(self):
         sub = self.r/'nested'
         sub.mkdir()
@@ -239,7 +241,9 @@ class Stable(unittest.TestCase):
         self.git('switch','-q','main')
         self.git('merge','--ff-only','feat/T-01-demo')
         self.cli('close',A)
-        self.assertIn('status: закрыта',self.p.read_text())
+        self.assertFalse(self.p.exists())
+        archived = self.r/tf.CARDS/'completed'/tf.today()[:7]/self.p.name
+        self.assertIn('status: закрыта',archived.read_text())
         self.cli('validate')
 
     def test_changed_criteria_and_build(self):
@@ -291,7 +295,7 @@ class Stable(unittest.TestCase):
         cfg=self.r/'docs/backlog/config.toml'
         cfg.write_text('[project]\nprefix="QA"\ndefault_priority="P1"\nbase_branch="integration"\n[workflow]\nrequire_pr=false\n')
         self.cli('new','--title','project')
-        self.assertIn('priority: P1',self.p.with_name('QA-01.md').read_text())
+        self.assertIn('priority: P1',(self.r/tf.CARDS/'planned/QA-01.md').read_text())
         self.git('switch','-qc','integration')
         make(self.r,A)
         make(self.r,B,deps=A)
@@ -389,8 +393,8 @@ class Stable(unittest.TestCase):
         (self.r/tf.CONFIG).write_text('[execution]\nparallel_tasks=true\n[workflow]\nrequire_pr=false\n')
         for title, files, dep in [('count','count.txt',''),('report','report.txt',A),('help','help.txt','')]:
             self.cli('new','--title',title,'--files',files,'--depends',dep)
-            cid = sorted(p.stem for p in (self.r/tf.CARDS).glob('T-*.md'))[-1]
-            path = self.r/tf.CARDS/(cid+'.md')
+            cid = sorted(p.stem for p in (self.r/tf.CARDS/'planned').glob('T-*.md'))[-1]
+            path = self.r/tf.CARDS/'planned'/(cid+'.md')
             data = path.read_text().replace('\n—\n','\nПроверить '+title+'\n',1)
             data = data.replace('AC1 —\n', 'AC1 — есть '+files+'\n').replace('- [ ] AC2 —\n','')
             data = data.replace('ST1 —\n','ST1 — [AC1] test -s '+files+' → 0\n').replace('- [ ] ST2 —\n','')
@@ -432,7 +436,7 @@ class Stable(unittest.TestCase):
                 git(repo,'add',file)
                 git(repo,'commit','-qm','result')
                 self.assertGreater(target.stat().st_size,0)
-                card=repo/tf.CARDS/(cid+'.md')
+                card=repo/tf.CARDS/'planned'/(cid+'.md')
                 text=card.read_text().replace('- [ ]','- [x]').replace('## Доказательства','## Доказательства\nST1: не пуст')
                 card.write_text(text)
                 transition('review',cid)
@@ -444,7 +448,7 @@ class Stable(unittest.TestCase):
                 git(repo,'merge','--no-edit',branch)
                 git(repo,'push','-q','origin','main')
                 transition('close',cid)
-                git(repo,'add',str(card))
+                git(repo,'add','-A','--',str(tf.CARDS))
                 git(repo,'commit','-qm','close')
                 self.cli('unreserve',cid,'--publish',cwd=repo,ok=False)
                 git(repo,'push','-q','origin','main')
@@ -594,7 +598,7 @@ class Stable(unittest.TestCase):
         self.git('merge','--ff-only','feat/T-01-demo')
         self.cli('close',A)
         self.cli('reopen',A)
-        self.assertIn('status: готова',self.p.read_text())
+        self.assertIn('status: готова',(self.r/tf.CARDS/'planned/T-01.md').read_text())
 
     def test_nested_root_and_default_hooks_are_preserved(self):
         nested=self.r/'nested'

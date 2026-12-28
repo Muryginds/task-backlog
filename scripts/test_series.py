@@ -36,7 +36,7 @@ class Series(unittest.TestCase):
         for i, path in enumerate(('src/a', 'src', 'other', 'src2/file', 'lib'), 1):
             args = ['--depends', A] if i == 3 else []
             self.cli('new', '--title', path, '--files', path, *args)
-            self.p = self.r/tf.CARDS/f'T-{i:02}.md'
+            self.p = self.r/tf.CARDS/'planned'/f'T-{i:02}.md'
             base.Stable.fill(self)
             self.cli('ready', self.p.stem)
         if enabled:
@@ -61,7 +61,7 @@ class Series(unittest.TestCase):
                         '--snapshot', state['snapshot'], *pins, ok=ok)
 
     def publish(self, cid, name, url=PR):
-        self.p = self.r/tf.CARDS/(cid+'.md')
+        self.p = self.r/tf.CARDS/'planned'/(cid+'.md')
         (self.r/name).parent.mkdir(exist_ok=True)
         (self.r/name).write_text('ok')
         self.commit()
@@ -98,9 +98,9 @@ class Series(unittest.TestCase):
         self.assertEqual(third['target'], 'T-05')
         self.assertIn('--verified', self.take(third, *pins[:2], ok=False))
         self.take(third, *pins)
-        self.assertEqual(self.git('diff','--name-only'), str(tf.CARDS/'T-05.md'))
+        self.assertEqual(self.git('diff','--name-only'), str(tf.CARDS/'planned'/'T-05.md'))
         self.assertEqual(self.git('rev-parse','main'), self.tip)
-        self.assertIn('status: на проверке', self.git('show', 'feat/T-01-work:'+str(tf.CARDS/'T-01.md')))
+        self.assertIn('status: на проверке', self.git('show', 'feat/T-01-work:'+str(tf.CARDS/'planned'/'T-01.md')))
 
     def test_explicit_opt_in_and_shared_guard(self):
         self.setup_queue(False)
@@ -178,7 +178,7 @@ class Series(unittest.TestCase):
             out = list(pool.map(attempt, range(2)))
         self.assertEqual(sum('"decision": "work"' in s for s in out), 1, out)
         self.assertEqual(sum('вершину базы' in s for s in out), 1, out)
-        self.assertEqual(self.git('diff','--name-only'), str(tf.CARDS/'T-01.md'))
+        self.assertEqual(self.git('diff','--name-only'), str(tf.CARDS/'planned'/'T-01.md'))
         self.assertEqual(self.git('ls-remote','--heads','origin'), self.tip+'\trefs/heads/main')
 
     def test_unknown_branch_with_changed_task_must_stop(self):
@@ -233,7 +233,7 @@ class Series(unittest.TestCase):
         self.setup_queue()
         other = self.origin.parent/'detached'
         self.git('worktree','add','-q','--detach',str(other),self.tip)
-        path = other/tf.CARDS/(B+'.md')
+        path = other/tf.CARDS/'planned'/(B+'.md')
         path.write_text(path.read_text().replace('status: готова','status: в работе')
                         .replace('owner: —', 'owner: Demo').replace('branch: —','branch: other-work'))
         self.git('-C',str(other),'commit','-qam','occupied')

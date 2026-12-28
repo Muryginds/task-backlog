@@ -63,7 +63,9 @@ tf show T-01
 
 The IDs here and below assume an initially empty backlog with the prefix `T`. A draft appears on the board without blocking other tasks. `new --strict` also saves the draft but exits with code 1 to signal that it needs more detail. If you have a question for the owner, add it under `Заметки` (Notes) and run `tf clarify T-01`.
 
-Open `docs/backlog/cards/T-01.md`. Keep the Russian `##` headings and fill in the goal, context, scope and constraints, plan, risks, and next step. Replace the placeholders under `Критерии приёмки` (Acceptance criteria), `Самопроверки` (Self-checks), and `Проверки оператором` (Manual checks). For example:
+Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `closed` date. Every other status, including accepted and cancelled, belongs in `cards/planned/<ID>.md`. `new`, `close` and `reopen` handle placement. Keep `_TEMPLATE.md` in `cards/`. For legacy flat queues, run `organize --dry-run` first. With permission, run `organize` on a clean base without concurrent changes. After any move, update direct links and custom tools, stage both sides of each move, and verify `validate --index` and the board. Do not copy cards or infer dates from commits.
+
+Open `docs/backlog/cards/planned/T-01.md`. Keep the Russian `##` headings and fill in the goal, context, scope and constraints, plan, risks, and next step. Replace the placeholders under `Критерии приёмки` (Acceptance criteria), `Самопроверки` (Self-checks), and `Проверки оператором` (Manual checks). For example:
 
 ```md
 ## Критерии приёмки
