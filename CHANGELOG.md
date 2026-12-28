@@ -2,6 +2,11 @@
 
 **English** | [Русский](CHANGELOG.ru.md)
 
+## 1.5.0 — 2026-12-28
+
+- `organize --links` updates simple inline links in a flat Git queue without replacing review seals. Use a full clone and preview with `--dry-run`.
+- Closing or reopening a linked card adjusts incoming links in other cards. Verify external links separately.
+
 ## 1.4.0 — 2026-12-28
 
 - The Closed section shows the ten latest closures. `close` writes `closed` and `closed_at` from one UTC instant (e.g. `2026-12-28T15:42:17Z`). Within a day, timed entries come first, newest first; ties and date-only entries use ascending ID. Do not backfill old cards. `reopen` clears both fields. Calendar dates for creation and acceptance also use UTC.
