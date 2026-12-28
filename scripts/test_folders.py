@@ -10,6 +10,67 @@ class Folders(unittest.TestCase):
     cli = base.Stable.cli
     commit = base.Stable.commit
 
+    def test_clock_board(self):
+        import itertools
+        day = '2001-12-25'
+        def row(i, stamp=None, date=day):
+            key = f'T-{i:02}'
+            meta = dict(id=key, title='demo', status='закрыта', closed=date,
+                        priority='P1' if i == 3 else 'P2')
+            if stamp:
+                meta['closed_at'] = date + 'T' + stamp + 'Z'
+            return key, dict(meta=meta)
+        rows = [row(1), row(2,'12:00:00'), row(3,'12:00:00'), row(4,'00:00:00'),
+                row(5,'23:59:59','2001-12-24')]
+        def order(board):
+            return [line.split()[1] for line in board.splitlines() if line.startswith('| T-')]
+        for seq in itertools.permutations(rows):
+            board = tf.render_board(dict(seq))
+            self.assertEqual(order(board), ['T-02','T-03','T-04','T-01','T-05'])
+            self.assertIn('2001-12-25 00:00:00 UTC', board)
+            self.assertIn('| T-01 | demo | 2001-12-25 |', board)
+        many = dict([row(i) for i in range(1,12)] + [row(12,'01:00:00')])
+        self.assertEqual(order(tf.render_board(many)), ['T-12']+[f'T-{i:02}' for i in range(1,10)])
+
+    def test_clock_inactive(self):
+        for status in ('черновик','уточняется','отменена'):
+            with self.subTest(status=status):
+                make(self.r,A,status=status,notes='Не нужно')
+                self.cli('validate')
+                path = self.r/tf.CARDS/'T-01.md'
+                path.write_text(tf.set_fields(path.read_text(),dict(closed_at='2001-12-25T00:00:00Z')))
+                self.assertIn('closed_at',self.cli('validate',ok=False))
+
+    def test_clock_validate(self):
+        make_closed(self.r,A)
+        path = self.r/tf.CARDS/'T-01.md'
+        original = path.read_text()
+        self.cli('validate')
+        for value in ('2001-12-25T00:00:00Z','2001-12-25T23:59:59Z'):
+            path.write_text(tf.set_fields(original,dict(closed_at=value)))
+            self.cli('validate')
+        for value in ('2001-12-24T11:00:00Z','2001-12-25T24:00:00Z',
+                      '2001-12-25T12:00:00','2001-12-25T11:00:00+00:00','12:00'):
+            path.write_text(tf.set_fields(original,dict(closed_at=value)))
+            self.assertIn('closed_at', self.cli('validate',ok=False))
+        make(self.r,B)
+        path.write_text(original)
+        other = path.with_name('T-02.md')
+        other.write_text(tf.set_fields(other.read_text(),dict(closed_at='2001-12-25T12:00:00Z')))
+        self.assertIn('closed_at', self.cli('validate',ok=False))
+
+    def test_clock_history(self):
+        make_closed(self.r,A)
+        path = self.r/tf.CARDS/'T-01.md'
+        self.commit()
+        base_sha = self.git('rev-parse','HEAD').strip()
+        path.write_text(tf.set_fields(path.read_text(),dict(closed_at='2001-12-25T01:02:03Z')))
+        self.git('add','-A')
+        self.assertIn('closed_at',self.cli('validate','--index',ok=False))
+        self.git('commit','-qm','alter closure')
+        self.assertIn('closed_at',self.cli('validate',ok=False))
+        self.assertIn('closed_at',self.cli('validate','--base',base_sha,ok=False))
+
     def test_new(self):
         self.cli('init')
         self.cli('new','--title','demo')

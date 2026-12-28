@@ -1,7 +1,7 @@
 ---
 name: task-backlog
 description: "Use for Git task backlogs in docs/backlog/cards/."
-version: 1.3.0
+version: 1.4.0
 author: Muryginds, Hermes Agent
 license: MIT
 platforms: [linux, macos]

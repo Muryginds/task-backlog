@@ -20,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 BACKLOG = Path("docs/backlog")
 CARDS = BACKLOG / "cards"
@@ -102,7 +102,7 @@ def git(root, *args):
 
 
 def today():
-    return datetime.date.today().isoformat()
+    return datetime.datetime.now(datetime.timezone.utc).date().isoformat()
 
 
 def guard(path):
@@ -707,6 +707,14 @@ def validate_card(cards, cid, card):
         for key in FIELDS_WHEN_TAKEN + ('pr', 'closed'):
             if filled(meta.get(key)):
                 bad('`%s`: `%s` должен быть `—` — карточку ещё не взяли' % (status, key))
+    stamp = meta.get('closed_at', '—')
+    if stamp != '—':
+        if status != 'закрыта':
+            bad('closed_at допускается только для закрытой карточки')
+        elif (not isinstance(stamp, str) or not re.fullmatch(
+                r'[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z', stamp)
+                or stamp[:10] != meta.get('closed')):
+            bad('closed_at: требуется YYYY-MM-DDTHH:MM:SSZ с датой closed')
     if meta.get('format','1') != '1':
         bad('неизвестный format')
     if status in DRAFT:
@@ -974,8 +982,30 @@ def same_closure(root, card, ref):
     return meta_of(previous) == meta_of(card) and previous.get('body') == card['body']
 
 
+def check_closure_clock(root, card, ref):
+    """Follow this closed interval only, across moves and intervening edits."""
+    stamp = meta_of(card).get('closed_at', '—')
+    while ref:
+        name = previous_card(root, ref, card)
+        if not name:
+            break
+        raw = subprocess.check_output(['git','cat-file','blob',ref+':'+name],cwd=root)
+        old = read_card(card['path'], raw)
+        if status_of(old) != 'закрыта':
+            break
+        if meta_of(old).get('closed_at', '—') != stamp:
+            raise CardError(f'{cid_of(card)}: нельзя менять closed_at без reopen')
+        commit = checked(root,'log','-1','--first-parent','--diff-merges=first-parent',
+                         '--no-renames','--format=%H','--no-patch',ref,'--',name).strip()
+        if not commit:
+            raise CardError(f'{cid_of(card)}: нет истории closed_at')
+        ref = git(root,'rev-parse','--verify','-q',commit+'^1')
+
+
 def closure_error(root, card, ref, base=None):
     """Check the tree that integrated this closure, not today's unrelated work."""
+    if status_of(card) == 'закрыта':
+        check_closure_clock(root, card, ref)
     expected = meta_of(card).get('revision')
     if status_of(card) != 'закрыта' or not filled(expected):
         return None
@@ -1864,6 +1894,11 @@ def cmd_next(root):
     return 0
 
 
+def closure_stamp(card):
+    m = meta_of(card)
+    return m['closed_at'] if filled(m.get('closed_at')) else str(m.get('closed', '—'))
+
+
 def render_board(cards):
     by = {s: [] for s in STATUSES}
     for c in cards.values():
@@ -1873,7 +1908,9 @@ def render_board(cards):
     free = sorted(by["свободна"] + by["готова"], key=sort_key)
     now = [c for c in free if ready(cards, cid_of(c))]
     blocked = [c for c in free if not ready(cards, cid_of(c))]
-    closed = sorted(by["закрыта"], key=lambda c: str(meta_of(c).get("closed", "")), reverse=True)
+    # Stable second pass keeps ascending IDs for ties, including date-only records.
+    closed = sorted(by['закрыта'], key=cid_of)
+    closed.sort(key=closure_stamp, reverse=True)
     hidden = len(closed) - CLOSED_SHOWN
     none = "| — | — | — | — |"
     out = ["Доска генерируется командой `board`; руками не править — править карточки.",
@@ -1893,7 +1930,7 @@ def render_board(cards):
     out += ["| %s | %s | %s |" % (cid_of(c), cell(meta_of(c)["title"]), ", ".join(blocked_reason(cards, cid_of(c))))
             for c in blocked] or ["| — | — | — |"]
     out += ["", "## Закрыта", "", "| ID | Задача | Закрыта | PR |", "|---|---|---|---|"]
-    out += ["| %s | %s | %s | %s |" % (cid_of(c), cell(meta_of(c)["title"]), meta_of(c).get("closed", "—"),
+    out += ["| %s | %s | %s | %s |" % (cid_of(c), cell(meta_of(c)["title"]), closure_stamp(c).replace("T", " ").replace("Z", " UTC"),
                                       link(meta_of(c).get("pr", "—"))) for c in closed[:CLOSED_SHOWN]] or [none]
     if hidden > 0:
         out += ["", "Ещё %d закрытых — файлы в `cards/`." % hidden]
@@ -1987,7 +2024,7 @@ def base_branch(root):
 
 def seal(card):
     # Bind the actual contract, evidence, code fingerprint and operator decisions.
-    fields = {k: v for k, v in meta_of(card).items() if k not in ('seal', 'closed', 'status')}
+    fields = {k: v for k, v in meta_of(card).items() if k not in ('seal', 'closed', 'closed_at', 'status')}
     return digest(json.dumps([fields, card['body']], sort_keys=True).encode())
 
 
@@ -2600,7 +2637,7 @@ def reset_checks(text, card):
     fields = ('Критерии приёмки', 'Самопроверки', 'Проверки оператором', 'Доказательства')
     record = [f'{today()} · {status_of(card)}']
     m = meta_of(card)
-    record += [f'{k}: {m[k]}' for k in ('owner','branch','pr','revision','checked_run','accepted_by','closed','autonomy') if filled(m.get(k))]
+    record += [f'{k}: {m[k]}' for k in ('owner','branch','pr','revision','checked_run','accepted_by','closed','closed_at','autonomy') if filled(m.get(k))]
     for name in fields:
         record.extend([name, card_secs(card, name)])
         text = replace_section(text, name, clear if name != 'Доказательства' else lambda _: '\n—\n\n')
@@ -2621,7 +2658,7 @@ def accept(root, card, text, args, changes):
     selected = set(args.items)
     if (mt and not selected) or not selected <= pending or len(selected) != len(args.items):
         raise CardError('укажите только явно принятые неповторяющиеся MT')
-    date = datetime.date.today().strftime('%d.%m.%Y')
+    date = datetime.date.fromisoformat(today()).strftime('%d.%m.%Y')
     def sign(body):
         for item in sorted(selected):
             pattern = r'^(\s*-\s+)\[ \](\s*' + re.escape(item) + r'\b.*)$'
@@ -2733,12 +2770,13 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
             changes['checked_run'] = checked_run(root,card)
     elif cmd == "close":
         integrated(root, card, cards.policy.get('base_branch') or base_branch(root))
-        changes['closed'] = today()
+        stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+        changes.update(closed=stamp[:10], closed_at=stamp)
     elif cmd == "release":
         changes.update(owner="—", branch="—", pr="—")
         note = "Освобождена: %s" % args.reason if args.reason else None
     elif cmd == "reopen":
-        changes.update(closed='—', pr='—')
+        changes.update(closed='—', closed_at='—', pr='—')
         if status == 'закрыта':
             changes.update(status='готова', owner='—', branch='—')
         note = "Возвращена в работу: %s" % args.reason if args.reason else None
@@ -2861,6 +2899,8 @@ def validate_index(root, ids):
         for cid, card in cards.items():
             if ids and cid not in ids:
                 continue
+            if head and status_of(card) == 'закрыта' and str(card['path'].relative_to(snapshot)).encode() in changed:
+                check_closure_clock(root, card, head)
             if head and (str(card['path'].relative_to(snapshot)).encode() not in changed
                          or same_closure(root,card,head)):
                 if 'error' not in card:

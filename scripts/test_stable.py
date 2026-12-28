@@ -244,7 +244,11 @@ class Stable(unittest.TestCase):
         self.assertFalse(self.p.exists())
         archived = self.r/tf.CARDS/'completed'/tf.today()[:7]/self.p.name
         self.assertIn('status: закрыта',archived.read_text())
+        self.assertRegex(archived.read_text(),r'(?m)^closed_at: '+tf.today()+r'T\d{2}:\d{2}:\d{2}Z$')
         self.cli('validate')
+        self.commit()
+        self.cli('reopen',A,'--reason','more work')
+        self.assertIn('closed_at: —',(self.r/tf.CARDS/'planned'/self.p.name).read_text())
 
     def test_changed_criteria_and_build(self):
         self.review()
