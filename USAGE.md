@@ -94,6 +94,10 @@ git diff --check
 
 Also inspect new, untracked files. Get the cards and board into the base branch under the project’s rules. Don’t create IDs concurrently in independent clones: shared claims apply to cards that have already been published. Allocate new IDs sequentially or use distinct prefixes.
 
+`tf validate` checks the current state. Before promoting a draft, run `tf preview ready T-01`. Before handoff, run `tf preview review T-01 --pr https://example.org/team/project/pull/42`. An open AC blocks review; an unchecked operator test alone does not. The preview does not edit or sign cards, run ST commands or contact the claims ledger. Exit 1 means a blocker or an unverified condition (`не проверено`), including required check receipts or shared claims. Exit 0 means no local blocker found, not permission to write.
+
+To reject a changed commit, pass the full HEAD printed by the preview to `tf review T-01 --pr URL --expect-head SHA`. The real transition checks the current inputs again. The SHA pins the commit, not uncommitted edits to the card.
+
 ## 4. Do the work and hand it off
 
 **Stop at PRs, not merges:** With `review_series = true`, use only `series take` even for one task: `take`, `take-next` and starting `cycle` are disabled. opt into a [review series](references/series.md) by agreement for one contributor. After verifying each PR, the agent starts the next independent task from the same base. `tf series report` works offline even when the mode is disabled. If no task is available, the agent groups the questions and lists dependencies that would remain after PR closure.

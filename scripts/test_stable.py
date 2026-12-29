@@ -38,6 +38,125 @@ class Stable(unittest.TestCase):
             self.p = self.r/tf.CARDS/"planned/T-01.md"
         return out
 
+    def preview_card(self, status, marks='', arrow='→', link='AC1', evidence=True):
+        def box(label):
+            return '[x]' if label in marks else '[ ]'
+        work = status == 'в работе'
+        make(self.r, A, status=status, files='result', owner='test' if work else '—',
+             branch='feat/test' if work else '—', ac=f'- {box("AC")} AC1 — результат',
+             st=f'- {box("ST")} ST1 — [{link}] touch forbidden {arrow} результат',
+             mt=f'- {box("MT")} MT1 — [AC1] проверить → видно — Operator, 25.12.2001',
+             evid='ST1: проверено' if evidence else 'нет отчёта')
+        self.p.write_text(self.p.read_text().replace('type:', 'format: 1\ntype:'))
+
+    def snapshot_preview(self):
+        return {p.relative_to(self.r): (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in self.r.rglob('*') if p.is_file()}
+
+    def test_preview_ready_grid(self):
+        from itertools import product
+        for status, marks, arrow, link in product(('черновик','уточняется'),
+                ('','AC','ST','MT'), ('→','->'), ('AC1','AC2')):
+            with self.subTest(case=(status, marks, arrow, link)):
+                self.preview_card(status, marks, arrow, link)
+                ok = not marks and arrow == '→' and link == 'AC1'
+                self.assertEqual(run(self.r, 'validate')[0], 0)
+                before = self.snapshot_preview()
+                self.assertEqual(run(self.r, 'preview', 'ready', A)[0], int(not ok))
+                self.assertEqual(before, self.snapshot_preview())
+                self.assertEqual(run(self.r, 'ready', A)[0], int(not ok))
+
+    def preview_repo(self):
+        self.git('switch','-c','feat/test')
+        (self.r/'result').write_text('v1')
+        self.git('add','result')
+        self.git('commit','-m','result')
+        self.preview_card('в работе','ACST')
+
+    def test_preview_review_grid(self):
+        from itertools import product
+        self.preview_repo()
+        for ac, st, evidence, mt in product((False, True), repeat=4):
+            with self.subTest(case=(ac, st, evidence, mt)):
+                self.preview_card('в работе', 'AC'*ac+'ST'*st+'MT'*mt, evidence=evidence)
+                before = self.snapshot_preview()
+                code, text = run(self.r,'preview','review',A,'--pr',PR)
+                ok = ac and st and evidence and not mt
+                self.assertEqual(code, int(not ok), text)
+                for missing, label in ((not ac,'AC1'),(not st,'ST1'),(not evidence,'доказательства'),(mt,'MT1')):
+                    if missing:
+                        self.assertIn(label,text)
+                self.assertEqual(before,self.snapshot_preview())
+                self.cli('review',A,'--pr',PR,ok=ok)
+
+    def test_preview_snapshot(self):
+        from unittest.mock import patch
+        self.preview_repo()
+        head = self.git('rev-parse','HEAD')
+        before = self.snapshot_preview()
+        with patch.object(tf,'seal',side_effect=AssertionError), patch.object(tf,'atomic',side_effect=AssertionError):
+            self.assertIn(head,self.cli_preview())
+        self.assertEqual(before,self.snapshot_preview())
+        (self.r/'result').write_text('v2')
+        self.cli('review',A,'--pr',PR,ok=False)
+        self.git('commit','-am','v2')
+        self.cli('review',A,'--pr',PR,'--expect-head',head,ok=False)
+        self.assertIn('status: в работе',self.p.read_text())
+        self.cli('review',A,'--pr',PR,'--expect-head',self.git('rev-parse','HEAD'))
+
+    def cli_preview(self):
+        code, text = run(self.r,'preview','review',A,'--pr',PR)
+        self.assertEqual(code,0,text)
+        return text
+
+    def test_preview_race(self):
+        from argparse import Namespace
+        self.preview_repo()
+        before = self.p.read_bytes()
+        args = Namespace(cmd='review', id=A, pr=PR, expect_head=self.git('rev-parse','HEAD'))
+        self.assertIn(args.expect_head, self.cli_preview())
+        def change_work():
+            (self.r/'result').write_text('v2')
+        with self.assertRaisesRegex(tf.CardError, 'закоммитьте|измен'):
+            tf.cmd_transition(self.r, args, verify_start=change_work)
+        self.assertEqual(self.p.read_bytes(), before)
+
+    def test_preview_missing_section(self):
+        self.preview_repo()
+        self.preview_card('в работе','MT')
+        self.p.write_text(self.p.read_text().replace('## Доказательства','## Other'))
+        before = self.snapshot_preview()
+        text = self.cli('preview','review',A,ok=False)
+        for token in ('Доказательства','AC1','ST1','MT1','--pr'):
+            self.assertIn(token,text)
+        self.assertEqual(before,self.snapshot_preview())
+
+    def test_preview_pr_field(self):
+        self.preview_repo()
+        before = self.snapshot_preview()
+        for suffix in ('\u200b','\x01'):
+            args = ('review',A,'--pr',PR+suffix)
+            self.assertIn('pr: нужна одна строка',self.cli(*args,ok=False))
+            self.assertIn('pr: нужна одна строка',self.cli('preview',*args,ok=False))
+        self.assertEqual(before,self.snapshot_preview())
+
+    def test_preview_incomplete_st(self):
+        self.preview_repo()
+        self.p.write_text(self.p.read_text().replace('ST1 — [AC1] touch forbidden → результат',''))
+        self.assertIn('ST',self.cli('preview','review',A,'--pr',PR,ok=False))
+
+    def test_preview_unknown(self):
+        from unittest.mock import patch
+        self.preview_repo()
+        (self.r/tf.CONFIG).write_text('[execution]\nparallel_tasks = true\n[workflow]\nrequire_checks = true\n')
+        self.preview_card('в работе','ST')
+        before = self.snapshot_preview()
+        with patch.object(tf,'Ledger',side_effect=AssertionError), patch.object(tf,'checked_run',side_effect=AssertionError):
+            text = self.cli('preview','review',A,ok=False)
+            for token in ('AC1','--pr','не проверено','бронь','check'):
+                self.assertIn(token,text)
+        self.assertEqual(before,self.snapshot_preview())
+
     def test_kit_version_matches_both_languages(self):
         import re
         root = CLI.parents[1]
