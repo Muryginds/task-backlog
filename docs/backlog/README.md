@@ -73,6 +73,7 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 | ID | Задача | Закрыта | PR |
 |---|---|---|---|
+| TB-01 | Загрузка правил по роли и режиму без потери ограничений | 2026-12-29 18:52:33 UTC | [#5](https://github.com/Muryginds/task-backlog/pull/5) |
 | TB-11 | Один запуск на ОС с раздельными проверками Python 3.11–3.14 | 2026-12-29 15:35:39 UTC | [#4](https://github.com/Muryginds/task-backlog/pull/4) |
 | TB-08 | Измерять выигрыш на одинаковых задачах до изменения профиля | 2026-12-29 12:28:33 UTC | [#3](https://github.com/Muryginds/task-backlog/pull/3) |
 
@@ -88,5 +89,5 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 ## Принята
 
-- TB-01 · Загрузка правил по роли и режиму без потери ограничений
+—
 <!-- taskflow:board-end -->
