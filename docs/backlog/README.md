@@ -49,7 +49,7 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 | ID | Задача | PR | Владелец |
 |---|---|---|---|
-| TB-02 | Проверять допуск к ready и review без изменения карточки | [#6](https://github.com/Muryginds/task-backlog/pull/6) | Hermes |
+| — | — | — | — |
 
 ## Уточняется
 
@@ -64,7 +64,7 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 | TB-03 | Сделать ошибки accept и validate --base исправимыми с первого раза | TB-02: занят scripts/taskflow.py, TB-02: занят scripts/test_stable.py, TB-02: занят USAGE.md, TB-02: занят USAGE.ru.md |
 | TB-04 | Показывать все независимые причины остановки серии PR | TB-02: занят scripts/taskflow.py |
 | TB-05 | Развести режимы и синтаксис команд в EN и RU | TB-02: занят USAGE.md, TB-02: занят USAGE.ru.md |
-| TB-06 | Сравнить сводку brief с реальными маршрутами двух режимов | TB-02 (на проверке), TB-04 (готова), TB-05 (готова), TB-02: занят scripts/taskflow.py, TB-02: занят USAGE.md, TB-02: занят USAGE.ru.md |
+| TB-06 | Сравнить сводку brief с реальными маршрутами двух режимов | TB-02 (принята), TB-04 (готова), TB-05 (готова), TB-02: занят scripts/taskflow.py, TB-02: занят USAGE.md, TB-02: занят USAGE.ru.md |
 | TB-07 | Проверять результат каждого шага и не маскировать отказ последней командой | TB-05 (готова), TB-02: занят USAGE.md, TB-02: занят USAGE.ru.md |
 | TB-09 | Показывать карточку без подсказок только по явному запросу | TB-02: занят scripts/taskflow.py, TB-02: занят USAGE.md, TB-02: занят USAGE.ru.md |
 | TB-10 | Выбирать язык новых шаблонов без перезаписи существующей очереди | TB-05 (готова), TB-02: занят scripts/taskflow.py, TB-02: занят USAGE.md, TB-02: занят USAGE.ru.md |
@@ -89,5 +89,5 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 ## Принята
 
-—
+- TB-02 · Проверять допуск к ready и review без изменения карточки
 <!-- taskflow:board-end -->
