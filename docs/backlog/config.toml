@@ -1,0 +1,12 @@
+[project]
+prefix = "TB"
+default_priority = "P2"
+# base_branch = "main"  # иначе определяется по Git
+
+[workflow]
+require_pr = true
+# require_checks = true  # только после настройки личного списка команд
+# require_quality = true  # A3: согласованная база, регрессии, контрольные ошибки
+
+[execution]
+parallel_tasks = false  # true: отдельная ветка брони в origin
