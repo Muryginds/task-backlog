@@ -8,39 +8,64 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ['3.11', '3.12', '3.13', '3.14']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+
+      - name: Set up Python 3.11
+        id: py311
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
-      - name: Check release metadata, CLI lifecycle and regressions
-        env:
-          GIT_CONFIG_GLOBAL: /dev/null
-          GIT_CONFIG_NOSYSTEM: '1'
-          GIT_ALLOW_PROTOCOL: file
+          python-version: '3.11'
+      - name: Python 3.11 — regressions and invariants
+        if: ${{ !cancelled() && steps.py311.outcome == 'success' }}
         shell: bash
-        run: |
-          set -eo pipefail
-          python3 --version
-          git --version
-          log=$(mktemp)
-          python3 -B -m unittest discover -s scripts -v 2>&1 | tee "$log" || {
-            status=$?
-            awk '/^(ERROR|FAIL): [a-zA-Z0-9_]+ / {print "::error::" $1 " " $2}' "$log"
-            exit "$status"
-          }
-      - name: Check invariants
-        env:
-          GIT_ALLOW_PROTOCOL: file
-        run: python3 -B scripts/check_invariants.py
+        run: bash .github/scripts/check-python.sh 3.11
+
+      - name: Set up Python 3.12
+        id: py312
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Python 3.12 — regressions and invariants
+        if: ${{ !cancelled() && steps.py312.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/check-python.sh 3.12
+
+      - name: Set up Python 3.13
+        id: py313
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Python 3.13 — regressions and invariants
+        if: ${{ !cancelled() && steps.py313.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/check-python.sh 3.13
+
+      - name: Set up Python 3.14
+        id: py314
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Python 3.14 — regressions and invariants
+        if: ${{ !cancelled() && steps.py314.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/check-python.sh 3.14
