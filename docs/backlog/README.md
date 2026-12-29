@@ -53,7 +53,7 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 | ID | Задача | PR | Владелец |
 |---|---|---|---|
-| TB-01 | Загрузка правил по роли и режиму без потери ограничений | [#5](https://github.com/Muryginds/task-backlog/pull/5) | Hermes |
+| — | — | — | — |
 
 ## Уточняется
 
@@ -88,5 +88,5 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 ## Принята
 
-—
+- TB-01 · Загрузка правил по роли и режиму без потери ограничений
 <!-- taskflow:board-end -->
