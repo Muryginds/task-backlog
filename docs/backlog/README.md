@@ -54,7 +54,7 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 | ID | Задача | PR | Владелец |
 |---|---|---|---|
-| TB-11 | Один запуск на ОС с раздельными проверками Python 3.11–3.14 | [#4](https://github.com/Muryginds/task-backlog/pull/4) | Hermes |
+| — | — | — | — |
 
 ## Уточняется
 
@@ -88,5 +88,5 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 ## Принята
 
-—
+- TB-11 · Один запуск на ОС с раздельными проверками Python 3.11–3.14
 <!-- taskflow:board-end -->
