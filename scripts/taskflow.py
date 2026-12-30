@@ -147,9 +147,33 @@ def encode_like(text, before):
     return text.encode('utf-8-sig' if before.startswith(bytes.fromhex('efbbbf')) else 'utf-8')
 
 
+class TaskParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        parsed, extra = self.parse_known_args(args, namespace)
+        if extra:
+            message = 'unrecognized arguments: ' + ' '.join(extra)
+            if parsed.cmd in ('resume','pending'):
+                message += '\n' + view_hint(parsed.cmd)
+            self.error(message)
+        return parsed
+
+
+def view_hint(command):
+    return f'taskflow {command} — без ID. Для одной задачи: handoff ID или show ID.'
+
+
+BASE_HINT = ('нужен полный SHA доступной базы, предка HEAD. Для согласованной ссылки BASE_REF: '
+             'git rev-parse --verify --end-of-options "${BASE_REF}^{commit}"; '
+             'сверьте результат SHA, затем git merge-base --is-ancestor "$SHA" HEAD. '
+             'Только при коде 0: taskflow validate --base "$SHA"')
+BY_HINT = ('нужна подпись оператора: --by "QA-1" (пример); одна печатная строка с буквой '
+           'или цифрой, без запятой и длинного тире (—); дату добавит CLI. '
+           'Проверьте pending и укажите только подтверждённые MT')
+
+
 def main(argv=None, root=None):
     root = Path(root) if root else find_root()
-    parser = argparse.ArgumentParser(prog="taskflow", description="Очередь задач проекта в docs/backlog")
+    parser = TaskParser(prog="taskflow", description="Очередь задач проекта в docs/backlog")
     parser.add_argument("--version", action="version", version="taskflow " + __version__)
     parser.add_argument("--root", type=Path, default=None, help="корень проекта (по умолчанию текущий каталог или Git-корень)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -166,7 +190,7 @@ def main(argv=None, root=None):
     new.add_argument("--type", default="feature")
     new.add_argument("--priority", choices=PRIORITIES)
     new.add_argument("--depends", default="", help="ID через запятую")
-    new.add_argument("--files", default="", help="пути через запятую")
+    new.add_argument("--files", default="", help="пути через запятую: 'a.py,b.py' — два пути; запятая в имени недопустима")
     new.add_argument("--strict", action="store_true", help="сохранить черновик, вернуть 1 до оформления")
     check = sub.add_parser('check',allow_abbrev=False,help='выполнить разрешённые локальные проверки для ID')
     check.add_argument('id')
@@ -195,11 +219,13 @@ def main(argv=None, root=None):
             p.add_argument('--expect-head', help='отказать при смене полного SHA HEAD')
         if cmd == 'accept':
             p.add_argument('items', nargs='*', help='номера явно принятых MT')
-            p.add_argument('--by', required=True, help='кто подтвердил')
+            p.add_argument('--by', required=True, help=BY_HINT)
         if cmd in ("reopen", "release", "cancel"):
             p.add_argument("--reason", required=(cmd == "cancel"), help="причина — одна строка, попадает в «Заметки»")
     for command, desc in VIEWS.items():
         view = sub.add_parser(command, help=desc)
+        if command in ('resume','pending'):
+            view.description = view_hint(command)
         if command in ('show','history','handoff','unreserve'):
             view.add_argument('id')
         if command == 'unreserve':
@@ -249,7 +275,7 @@ def main(argv=None, root=None):
     validate = sub.add_parser("validate", help="проверить карточки")
     mode = validate.add_mutually_exclusive_group()
     mode.add_argument("--index", action="store_true")
-    mode.add_argument('--base', metavar='SHA', help='CI: проверить переходы от точной базы до HEAD')
+    mode.add_argument('--base', metavar='SHA', help=BASE_HINT)
     validate.add_argument("ids", nargs="*")
     sub.add_parser("board", help="перегенерировать доску")
     args = parser.parse_args(argv)
@@ -1198,7 +1224,7 @@ def cmd_validate(root, ids, *, base=None, snapshot=False, loaded=None):
         if (not head or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', base)
                 or git(root,'rev-parse','--verify',base+'^{commit}') != base
                 or git(root,'merge-base','--is-ancestor',base,head) is None):
-            raise CardError('нужен полный SHA доступной базы, предка HEAD')
+            raise CardError(BASE_HINT)
         if git(root,'status','--porcelain','--untracked-files=all','--',str(CARDS),str(CONFIG)) != '':
             raise CardError('проверка --base требует чистую очередь из HEAD')
     if head and not errs:
@@ -2819,12 +2845,13 @@ def accept(root, card, text, args, changes):
     if not valid_seal(card) or meta.get('revision') != revision(root, card):
         raise CardError('другая версия результата; выполните reopen')
     if not re.fullmatch(r'[^,—\n\r]+', args.by) or not args.by.isprintable() or not any(c.isalnum() for c in args.by):
-        raise CardError('нужна подпись оператора')
+        raise CardError(BY_HINT)
     mt = checklist(card_secs(card, 'Проверки оператором'))
     pending = {line.split()[0] for ok,line in mt if not ok}
     selected = set(args.items)
     if (mt and not selected) or not selected <= pending or len(selected) != len(args.items):
-        raise CardError('укажите только явно принятые неповторяющиеся MT')
+        raise CardError('укажите только явно принятые неповторяющиеся MT из pending; '
+                        'например MT1, если он подтверждён; без MT номера не нужны')
     date = datetime.date.fromisoformat(today()).strftime('%d.%m.%Y')
     def sign(body):
         for item in sorted(selected):
@@ -2991,7 +3018,8 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
     if cmd in ('take','review') and needs_scope(card):
         raise CardError('уточните files до начала работы')
     if cmd in ('review','accept') and git(root,'branch','--show-current') != meta_of(card).get('branch'):
-        raise CardError('переключитесь на ветку задачи')
+        raise CardError('переключитесь на ветку задачи: сравните git branch --show-current '
+                        f'с полем branch в taskflow handoff {cid}; используйте рабочую копию задачи')
     if cmd in ('take','review','accept','close') and git(root,'rev-parse','--git-dir') is not None:
         conflict = policy_conflict(root,cards)
         if conflict:

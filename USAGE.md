@@ -98,6 +98,13 @@ Also inspect new, untracked files. Get the cards and board into the base branch 
 
 To reject a changed commit, pass the full HEAD printed by the preview to `tf review T-01 --pr URL --expect-head SHA`. The real transition checks the current inputs again. The SHA pins the commit, not uncommitted edits to the card.
 
+### Correcting command arguments
+
+- `tf pending` and `tf resume` take no ID. Use `tf handoff ID` for the next step or `tf show ID` for the card.
+- `new --files 'a.py,b.py'` lists two paths. Shell quotes keep the argument together; a comma still separates paths, even inside quotes. A literal comma in a path cannot be represented.
+- For `accept`, compare `git branch --show-current` with `tf handoff ID`. Use the task worktree. Check `tf pending` and list only explicitly confirmed, outstanding MTs once each. Example: `tf accept T-01 MT1 --by 'QA-1'`. Replace the example with the actual operator. Use one printable line with a letter or digit, no comma or em dash. The CLI adds the date. Omit MT numbers when none are required.
+- For `validate --base`, first set `BASE_REF` to the agreed reference. Run `git rev-parse --verify --end-of-options "${BASE_REF}^{commit}"`. If successful, verify the full output against the intended base and assign it to `SHA`. Run `git merge-base --is-ancestor "$SHA" HEAD`. Only after exit 0 and with clean cards and configuration, run `tf validate --base "$SHA"`. Neither a branch name nor an abbreviated hash is a substitute.
+
 ## 4. Do the work and hand it off
 
 **Stop at PRs, not merges:** With `review_series = true`, use only `series take` even for one task: `take`, `take-next` and starting `cycle` are disabled. opt into a [review series](references/series.md) by agreement for one contributor. After verifying each PR, the agent starts the next independent task from the same base. `tf series report` works offline even when the mode is disabled. If no task is available, the agent groups the questions and lists dependencies that would remain after PR closure.
