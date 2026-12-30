@@ -158,12 +158,27 @@ class Series(unittest.TestCase):
         self.assertIn('revision', self.take(ready, *pin, ok=False))
         self.assertEqual(self.git('branch','--show-current'), 'main')
 
+    def test_blockers_board_drift(self):
+        self.setup_queue()
+        self.take(self.status())
+        board = self.r/tf.README
+        board.write_bytes(b'changed header\n' + board.read_bytes())
+        self.publish(A, 'src/a')
+        self.git('branch','feat/T-02-work')
+        text = self.cli('series','status',*self.options,ok=False)
+        self.assertIn('изменена доска',text)
+        self.assertIn('feat/T-01-work / T-01',text)
+        self.assertIn('feat/T-02-work / T-02',text)
+
     def test_review_with_extra_path(self):
         self.setup_queue()
         self.take(self.status())
         (self.r/'unexpected').write_text('outside approved scope')
         self.publish(A, 'src/a')
-        self.assertIn('вне согласованных', self.cli('series','status',*self.options,ok=False))
+        self.git('branch','feat/T-02-work')
+        text = self.cli('series','status',*self.options,ok=False)
+        self.assertIn('вне согласованных', text)
+        self.assertIn('feat/T-02-work / T-02',text)
 
     def test_two_processes_one_claim(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -180,6 +195,91 @@ class Series(unittest.TestCase):
         self.assertEqual(sum('вершину базы' in s for s in out), 1, out)
         self.assertEqual(self.git('diff','--name-only'), str(tf.CARDS/'planned'/'T-01.md'))
         self.assertEqual(self.git('ls-remote','--heads','origin'), self.tip+'\trefs/heads/main')
+
+    def blocker_fixture(self):
+        self.setup_queue()
+        plan = self.status()
+        self.take(plan)
+        self.git('branch','-m','side')
+        self.commit()
+        self.git('push','-q','origin','side')
+        self.git('switch','-q','main')
+        self.git('branch','feat/T-02-work')
+        return plan
+
+    def series_snapshot(self):
+        return (self.git('rev-parse','HEAD'),self.git('symbolic-ref','HEAD'),
+                self.git('for-each-ref'),self.git('ls-remote','--heads','origin'),
+                (self.r/'.git/index').read_bytes(),
+                {p:p.read_bytes() for p in (self.r/tf.CARDS).rglob('*.md')})
+
+    def test_blockers_combined(self):
+        plan = self.blocker_fixture()
+        before = self.series_snapshot()
+        text = self.cli('series','status',*self.options,ok=False)
+        self.assertIn('side / T-01',text)
+        self.assertIn('feat/T-02-work / T-02',text)
+        self.assertEqual(text.count('side / T-01'),1)
+        self.assertIn('назначение',text)
+        self.assertIn('старая ветка',text)
+        self.assertEqual(text.count('resume'),2)
+        self.assertNotIn('snapshot',text)
+        self.take(plan,ok=False)
+        self.take(dict(target=A,snapshot=text),ok=False)
+        self.assertEqual(before,self.series_snapshot())
+
+    def test_blockers_order(self):
+        from unittest.mock import patch
+        from test_taskflow import run
+        self.blocker_fixture()
+        local, live = tf.series_refs(self.r,'main',self.tip,None)
+        for side in (False,True):
+            for auto in (False,True):
+                names = {'main'} | ({'side'} if side else set()) | ({'feat/T-02-work'} if auto else set())
+                results = []
+                for reverse in (False,True):
+                    refs = tuple({k:d[k] for k in sorted(names,reverse=reverse) if k in d} for d in (local,live))
+                    with patch.object(tf,'series_refs',return_value=refs):
+                        if not (side or auto):
+                            self.assertEqual(run(self.r,'series','status',*self.options)[0],0)
+                            continue
+                        with self.assertRaises(SystemExit) as exc:
+                            run(self.r,'series','status',*self.options)
+                        text = str(exc.exception)
+                        self.assertEqual(text.count('side / T-01'),int(side))
+                        self.assertEqual(text.count('feat/T-02-work / T-02'),int(auto))
+                        results.append(text)
+                self.assertEqual(results,results[::-1])
+
+    def test_blockers_snapshot(self):
+        from unittest.mock import patch
+        from test_taskflow import run
+        self.setup_queue()
+        plan = self.status()
+        read = tf.series_refs
+        for stale in (False,True):
+            if stale:
+                self.git('branch','feat/T-02-work')
+            first = read(self.r,'main',self.tip,None)
+            second = (dict(first[0],other=self.tip),first[1])
+            with patch.object(tf,'series_refs',side_effect=[first,second]), self.assertRaisesRegex(SystemExit,'изменились') as stop:
+                run(self.r,'series','status',*self.options)
+            self.assertNotIn('старая ветка',str(stop.exception))
+            if stale:
+                self.git('branch','-D','feat/T-02-work')
+        original = tf.checked
+        def partial(root,*args,**kwargs):
+            if args[0]=='ls-remote':
+                return ''
+            return original(root,*args,**kwargs)
+        with patch.object(tf,'checked',partial), self.assertRaisesRegex(SystemExit,'origin'):
+            run(self.r,'series','status',*self.options)
+        dirty = self.r/'extra'
+        dirty.write_text('dirty')
+        self.cli('series','status',*self.options,ok=False)
+        dirty.unlink()
+        self.assertEqual(plan,self.status())
+        self.take(plan)
 
     def test_unknown_branch_with_changed_task_must_stop(self):
         self.setup_queue()
