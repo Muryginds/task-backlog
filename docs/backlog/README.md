@@ -43,13 +43,13 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 | ID | Задача | Владелец | Ветка |
 |---|---|---|---|
-| TB-03 | Сделать ошибки accept и validate --base исправимыми с первого раза | Hermes | `fix/TB-03-cli-diagnostics` |
+| — | — | — | — |
 
 ## На проверке
 
 | ID | Задача | PR | Владелец |
 |---|---|---|---|
-| — | — | — | — |
+| TB-03 | Сделать ошибки accept и validate --base исправимыми с первого раза | [#7](https://github.com/Muryginds/task-backlog/pull/7) | Hermes |
 
 ## Уточняется
 
