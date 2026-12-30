@@ -350,6 +350,66 @@ class Stable(unittest.TestCase):
                           .replace('## Доказательства','## Доказательства\n\nST1: test: ok'))
         self.cli('review',A,'--pr',PR)
 
+    def test_diagnostics_accept(self):
+        self.review()
+        self.commit()
+        original = self.p.read_bytes()
+        self.git('switch','-qc','other')
+        text = self.cli('accept',A,'MT1','--by','QA',ok=False)
+        for part in ('ветку задачи','git branch --show-current','handoff T-01'):
+            self.assertIn(part,text)
+        self.assertNotIn('--by',text)
+        self.assertEqual(self.git('branch','--show-current'),'other')
+        self.assertEqual(self.p.read_bytes(),original)
+        self.git('switch','-q','feat/T-01-demo')
+        for name in ('QA, 01.01.2001','QA — team','\n','!!!'):
+            text = self.cli('accept',A,'MT1','--by',name,ok=False)
+            for part in ('--by','запят','длинного тире','дат','pending'):
+                self.assertIn(part,text)
+            self.assertEqual(self.p.read_bytes(),original)
+        for ids in ((),('MT1','MT1'),('MT2',)):
+            self.assertIn('pending',self.cli('accept',A,*ids,'--by','QA-1',ok=False))
+            self.assertEqual(self.p.read_bytes(),original)
+        self.cli('accept',A,'MT1','--by','QA-1')
+        self.assertIn('accepted_by: QA-1, ',self.p.read_text())
+
+    def test_diagnostics_base(self):
+        self.cli('init')
+        self.commit()
+        base = self.git('rev-parse','HEAD')
+        self.git('update-ref','refs/remotes/origin/main',base)
+        self.git('switch','-qc','sibling')
+        self.git('commit','--allow-empty','-qm','side')
+        side = self.git('rev-parse','HEAD')
+        self.git('switch','-q','main')
+        self.git('commit','--allow-empty','-qm','next')
+        for value in ('HEAD','main','origin/main',base[:10],side,'0'*40):
+            text = self.cli('validate','--base',value,ok=False)
+            for part in ('полный SHA','git rev-parse --verify','git merge-base --is-ancestor','validate --base'):
+                self.assertIn(part,text)
+        self.assertEqual(self.cli('validate','--base',base),self.cli('validate'))
+        self.cli('new','--title','draft')
+        self.assertIn('чистую очередь',self.cli('validate','--base',base,ok=False))
+
+    def test_diagnostics_views(self):
+        self.cli('init')
+        for view in ('pending','resume'):
+            for args,code in (([view,'--help'],0),(['--root',str(self.r),view,A],2)):
+                p = sp.run([sys.executable,'-IB',CLI,*args],cwd=self.r,capture_output=True,text=True,timeout=20)
+                self.assertEqual(p.returncode,code)
+                for token in (view,'без ID','handoff ID','show ID'):
+                    self.assertIn(token,p.stdout+p.stderr)
+            self.cli(view)
+            self.assertEqual(self.cli(view,A,'--help'),self.cli(view,'--help'))
+            self.assertIn('без ID',self.cli(view,'--',ok=None))
+        self.assertIn('a.py,b.py',self.cli('new','--help'))
+        self.cli('new','--title','pair','--files','a.py,b.py')
+        self.assertEqual(tf.files_of(tf.load_cards(self.r)[A]),['a.py','b.py'])
+        for doc in ('USAGE.md','USAGE.ru.md'):
+            text = (CLI.parents[1]/doc).read_text()
+            for part in ('git merge-base --is-ancestor','handoff ID','show ID','--files \'a.py,b.py\''):
+                self.assertIn(part,text)
+
     def test_accept_and_integrate(self):
         self.review()
         self.cli('close',A,ok=False)
