@@ -49,7 +49,7 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 | ID | Задача | PR | Владелец |
 |---|---|---|---|
-| TB-03 | Сделать ошибки accept и validate --base исправимыми с первого раза | [#7](https://github.com/Muryginds/task-backlog/pull/7) | Hermes |
+| — | — | — | — |
 
 ## Уточняется
 
@@ -89,5 +89,5 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 ## Принята
 
-—
+- TB-03 · Сделать ошибки accept и validate --base исправимыми с первого раза
 <!-- taskflow:board-end -->
