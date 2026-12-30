@@ -47,16 +47,26 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 1. Compare `resume`, `handoff ID` and `history ID` with Git. A missing card on this branch does not mean completion. Hand off ID, branch, SHA, verified facts, uncommitted paths and next step.
 2. Search by outcome and key. For imports, follow [source reconciliation](references/source-reconciliation.md) and [migration checks](references/migration.md). Freeze requirements separately and compare all working trees before analysis and cleanup.
-3. Use `show ID` or `new --key`. Use `patch` to record goal, scope, exclusions, constraints, risks, paths and dependencies. Link every acceptance criterion (AC) to self-checks (ST) or manual checks (MT). Never pre-check items.
+3. Use `show ID` or `new --key report:daily --title Report`. Use the patch editor (not a CLI command) to record goal, scope, exclusions, constraints, risks, paths and dependencies. Link every acceptance criterion (AC) to self-checks (ST) or manual checks (MT). Never pre-check items.
 4. For algorithms, including read-only reviews, check `skill_view(name='invariant-check')`. If installed, apply it to each affected algorithm alongside normal tests. For planning only, schedule ST. Follow [algorithm checks](references/quality.md) even outside A3.
 5. Unknown paths or missing decisions: keep a draft, note the question and use `clarify`. Otherwise use `ready`. Stop here for planning; audits never claim work.
 
 ### Claim only after the specification lands on the base branch
 
-- **One task:** With `review_series = true`, use only `series take` even for one task: `take`, `take-next` and starting `cycle` are disabled. follow the [board rules](templates/README-header.md). Check `pending`, `doctor`, `next`, `blocked` and `show ID`. Resolve other branches and scope conflicts. From a clean base use `take-next --expect ID`. Only for explicit out-of-order work use a separate branch and `take ID`. Never bypass refusal.
+Choose one route from the current base configuration. Never switch routes after a refusal.
+
+- **Stop:** If the copy is stale, the mode is unknown or both flags are true, verify the base before claiming.
+- **Series:** With `review_series = true`, even for one task, run `series status`. Only on `decision=take` use `series take` with the verified target, snapshot and PR heads; otherwise stop. No manual selection or batch start.
+- **Shared claim:** With `parallel_tasks = true`, get permission to write the claim and append `--owner NAME --publish` to either ordinary selection command. No local batches.
+- **Local:** With both flags `false`, use `take-next --expect ID` on a clean current base or `take ID` on a separate branch for an agreed manual choice. Only for an approved batch with time and task limits use `cycle start` instead.
+- **Separate approval for each action:** `push`, `accept`, `close`, `unreserve`, `merge`. None implies another.
+
+Use `pending` and `resume` without an ID; use `handoff ID` for one card. In `new --title Report --files 'a.py,b.py'`, the comma separates two paths.
+
+- **Ordinary selection only (local or shared):** Follow the [board rules](templates/README-header.md). Check `pending`, `doctor`, `next`, `blocked` and `show ID`. Resolve other branches and scope conflicts. From a clean base use `take-next --expect ID`. Only for explicit out-of-order work use a separate branch and `take ID`. Never bypass refusal.
 - **Series of review PRs:** when asked to continue after each PR, read the [series rules](references/series.md). With approved `review_series`, verify every open PR. From the clean base use `series status` and only on `decision=take` use `series take`. Repeat after each verified PR without asking for acceptance until blocked or at a limit. Never merge. On stopping, group all questions, remaining dependencies and occupied paths separately from manual checks. In a sequential queue use `series report` for diagnosis; never switch policy yourself.
-- **Batch through closure:** require explicit task and time limits. Read [cycle rules](references/cycle.md). Use `cycle start` once. After closure or interruption run `cycle status` with the original key. Only for `decision=resume` verify target, closure, budget and permission before using `resume_argv`. Stop on uncertainty, missing approval or exhausted limits.
-- **Shared claim:** `--publish` needs permission to write claims. After interruption check `blocked`, `show ID` and Git. Follow [recovery](USAGE.md) in the original working tree only. Never repeat `take-next`, change IDs or abort without separate approval.
+- **Local batch through closure:** require explicit task and time limits. Read [cycle rules](references/cycle.md). Use `cycle start` once. After closure or interruption run `cycle status` with the original key. Only for `decision=resume` verify target, closure, budget and permission before using `resume_argv`. Stop on uncertainty, missing approval or exhausted limits.
+- **Claim recovery:** `--publish` needs permission to write claims. After interruption check `blocked`, `show ID` and Git. Follow [recovery](USAGE.md) in the original working tree only. Never repeat `take-next`, change IDs or abort without separate approval.
 - Before work verify claim, ID, owner and branch. Never retry an attempt with unknown outcome.
 
 ### Verify and hand off
