@@ -174,6 +174,10 @@ def main(argv=None, root=None):
     start.add_argument('--expect', metavar='ID', help='отказ, если первой стала другая задача')
     start.add_argument('--owner', help='исполнитель (по умолчанию git config user.name)')
     start.add_argument('--publish', action='store_true', help='разрешить запись общей брони в origin')
+    preview = sub.add_parser('preview', allow_abbrev=False, help='проверить переход без записи')
+    preview.add_argument('target', choices=('ready','review'))
+    preview.add_argument('id')
+    preview.add_argument('--pr', default='—')
     for cmd, (frm, to) in TRANSITIONS.items():
         hint = "`%s` → `%s`" % ("`/`".join(frm), to)
         if cmd == 'reopen':
@@ -188,6 +192,7 @@ def main(argv=None, root=None):
             p.add_argument("--branch", help="ветка (по умолчанию текущая, не основная)")
         if cmd == "review":
             p.add_argument("--pr", default='—', help="ссылка на PR/MR")
+            p.add_argument('--expect-head', help='отказать при смене полного SHA HEAD')
         if cmd == 'accept':
             p.add_argument('items', nargs='*', help='номера явно принятых MT')
             p.add_argument('--by', required=True, help='кто подтвердил')
@@ -268,6 +273,8 @@ def main(argv=None, root=None):
 
 
 def dispatch(root, args):
+    if args.cmd == 'preview':
+        return preview_transition(root, args)
     if args.cmd == 'series':
         return cmd_series(root, args)
     if args.cmd == 'cycle':
@@ -775,6 +782,18 @@ def validate_links(ac, st, mt, bad):
         bad('нет проверки или критерия: ' + ', '.join(sorted(defined ^ targets)))
 
 
+def review_fields(cards, card, status, ac, st, bad):
+    meta, secs = meta_of(card), card['secs']
+    if any(not ok for ok, _ in ac):
+        bad("не все критерии приёмки отмечены `[x]`")
+    if any(not ok for ok, _ in st):
+        bad("не все самопроверки отмечены `[x]`")
+    if cards.policy.get("require_pr", True) and not filled(meta.get("pr")):
+        bad("`%s` требует `pr:` (ссылка на PR)" % status)
+    if not has_text(secs.get("Доказательства", "")):
+        bad("`%s` требует непустой `## Доказательства`" % status)
+
+
 def validate_card(cards, cid, card):
     """Ошибки одной карточки: формат, обязательные поля и разделы, предусловия статуса."""
     if "error" in card:
@@ -893,14 +912,7 @@ def validate_card(cards, cid, card):
     if status != "закрыта" and filled(meta.get("closed")):
         bad("`closed` заполнена, а статус `%s` — верните `—`" % status)
     if status in ("на проверке", "принята", "закрыта"):
-        if any(not ok for ok, _ in ac):
-            bad("не все критерии приёмки отмечены `[x]`")
-        if any(not ok for ok, _ in st):
-            bad("не все самопроверки отмечены `[x]`")
-        if cards.policy.get("require_pr", True) and not filled(meta.get("pr")):
-            bad("`%s` требует `pr:` (ссылка на PR)" % status)
-        if not has_text(secs["Доказательства"]):
-            bad("`%s` требует непустой `## Доказательства`" % status)
+        review_fields(cards, card, status, ac, st, bad)
     if status in ('на проверке', 'принята', 'закрыта') and (meta.get('format') == '1' or filled(meta.get('seal')) or status == 'принята'):
         if not valid_seal(card) or not filled(meta.get('revision')):
             bad('после review изменились условия или доказательства; выполните reopen')
@@ -2720,29 +2732,35 @@ def checked_run(root,card,*,peer=True):
 
 
 def review_contract(root, card, base):
+    issue = next(contract_issues(root, card, base), None)
+    if issue:
+        raise CardError(issue)
+
+
+def contract_issues(root, card, base):
     if meta_of(card).get('format')!='1':
         return
-    expected = {line.split()[0] for _,line in checklist(card_secs(card,'Самопроверки'))}
+    expected = {line.split()[0] for _,line in checklist(card_secs(card,'Самопроверки')) if line.split()}
     evidence = card_secs(card,'Доказательства')
     found = set()
     for key,detail in re.findall(r'^[ \t]*(?:- )?(ST[0-9]+):[ \t]*(.*)$',evidence,re.M):
         if key in found or key not in expected or not has_text(detail):
-            raise CardError(f'{key}: проверьте доказательство и номер самопроверки')
+            yield f'{key}: проверьте доказательство и номер самопроверки'
         found.add(key)
     if expected-found:
-        raise CardError('нужны отдельные доказательства: '+', '.join(sorted(expected-found)))
+        yield 'нужны отдельные доказательства: '+', '.join(sorted(expected-found))
     targets = {norm_path(p) for p in files_of(card)}
     deleted = {norm_path(p) for p in str_list(meta_of(card).get('deleted',[]))}
     if not deleted <= targets:
-        raise CardError('deleted: перечислите удаляемые пути в files')
+        yield 'deleted: перечислите удаляемые пути в files'
     entries = set(checked(root,'ls-tree','-r','--name-only','-z','HEAD').split('\0'))
     for target in sorted(targets):
         present = any(p==target or p.startswith(target+'/') for p in entries)
         if target in deleted:
             if present or not git(root,'rev-parse','--verify','refs/heads/'+base+':'+target):
-                raise CardError(f'{target}: удаление не подтверждено относительно базы')
+                yield f'{target}: удаление не подтверждено относительно базы'
         elif not present:
-            raise CardError(f'{target}: нет результата в HEAD; для удаления укажите deleted')
+            yield f'{target}: нет результата в HEAD; для удаления укажите deleted'
 
 
 def revision(root, card, ref='HEAD'):
@@ -2756,7 +2774,7 @@ def revision(root, card, ref='HEAD'):
     paths.extend(':(exclude,top,literal)' + str(p) for p in (README, CARDS))
     if ref == 'HEAD':
         visible_index(root,paths)
-    if ref == 'HEAD' and git(root, 'status', '--porcelain', '--untracked-files=all', '--', *paths) != '':
+    if ref == 'HEAD' and git(root, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--', *paths) != '':
         raise CardError('сначала закоммитьте проверяемые изменения')
     # ls-tree does not support exclude pathspecs; scope the raw Git entries here.
     raw = git(root, 'ls-tree', '-rz', ref)
@@ -2855,6 +2873,91 @@ def transition_links(root, cards, cid, target):
     return edits
 
 
+def requires_receipt(root, cards, cid):
+    return (strict_review(root,cards) or strict_review(root,cards,'require_quality')
+            or quality_file(root).exists() or proof_store(root,cid).exists())
+
+
+def expect_head(root, args):
+    expected = getattr(args, 'expect_head', None)
+    if expected is not None and (not expected or git(root, 'rev-parse', '--verify', 'HEAD') != expected):
+        raise CardError('HEAD изменился или не указан полный SHA; повторите preview')
+
+
+def preview_transition(root, args):
+    cards = load_cards(root)
+    cid, cmd = args.id, args.target
+    if cid not in cards:
+        raise CardError(f'нет карточки `{cid}`')
+    card = cards[cid]
+    errors, unknown = validate_all(cards), []
+    allowed, target = TRANSITIONS[cmd]
+    if status_of(card) not in allowed:
+        errors.append(f'{cmd}: требуется статус из {allowed}')
+    if ID_RE.fullmatch(cid) and 'error' not in card:
+        ac, st, mt = (checklist(card_secs(card,k)) for k in
+                      ('Критерии приёмки','Самопроверки','Проверки оператором'))
+        if needs_scope(card):
+            errors.append('уточните files до начала работы')
+        if cmd == 'ready':
+            text = card['raw'].decode('utf-8-sig').replace('\r\n','\n')
+            raw = encode_like(set_fields(text, {'status': target}), card['raw'])
+            cards[cid] = read_card(card['path'], raw)
+            errors.extend(validate_all(cards))
+            if meta_of(card).get('format') == '1':
+                errors.extend(line.split()[0]+': снимите отметку' for ok,line in ac+st+mt if ok and line.split())
+        else:
+            try:
+                set_fields(card['raw'].decode('utf-8-sig').replace('\r\n','\n'), {'pr': args.pr})
+            except CardError as exc:
+                errors.append(str(exc))
+            proposed = dict(card, meta=dict(meta_of(card), pr=args.pr))
+            review_fields(cards, proposed, target, ac, st, errors.append)
+            if (cards.policy.get('require_pr',True) or filled(args.pr)) and not valid_url(args.pr):
+                errors.append('--pr: нужна ссылка http(s)://…')
+            errors.extend(line.split()[0]+': не отмечено' for ok,line in ac+st if not ok and line.split())
+            errors.extend(line.split()[0]+': снимите отметку' for ok,line in mt if ok and line.split())
+            preview_git(root, cards, cid, errors, unknown)
+    for issue in sorted(set(errors)):
+        print(issue if issue.startswith(cid+':') else f'{cid}: {issue}')
+    for issue in unknown:
+        print(f'{cid}: не проверено: {issue}')
+    if errors or unknown:
+        return 1
+    print(f'{cid}: {cmd}: локальных препятствий нет; переход не выполнен')
+    return 0
+
+
+def preview_git(root, cards, cid, errors, unknown):
+    card = cards[cid]
+    if cards.policy.get('parallel_tasks'):
+        unknown.append('общая бронь')
+    head = git(root,'rev-parse','--verify','HEAD')
+    if not head:
+        unknown.append('Git: HEAD, ветка, индекс, ревизия и check')
+    else:
+        print('HEAD:', head)
+        if git(root,'branch','--show-current') != meta_of(card).get('branch'):
+            errors.append('переключитесь на ветку задачи')
+        conflict = policy_conflict(root,cards)
+        if conflict:
+            errors.append(conflict)
+        for check in (lambda: visible_index(root,[str(CARDS),str(CONFIG)]),
+                      lambda: revision(root,card)):
+            try:
+                check()
+            except CardError as exc:
+                errors.append(str(exc))
+        if requires_receipt(root,cards,cid):
+            unknown.append('check: квитанция и независимая проверка')
+    try:
+        errors.extend(contract_issues(root,card,cards.policy.get('base_branch') or base_branch(root)))
+    except CardError as exc:
+        unknown.append(str(exc))
+    if head and git(root,'rev-parse','--verify','HEAD') != head:
+        unknown.append('HEAD изменился; повторите preview')
+
+
 def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=None, cycle=None):
     """Проверить переход в памяти до публикации и атомарной замены карточки."""
     cmd, cid = args.cmd, args.id
@@ -2881,6 +2984,8 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
     shared = cards.policy.get('parallel_tasks',False)
     if cmd == 'take' and verify_start is None and strict_review(root, cards, 'review_series'):
         raise CardError('review_series: используйте только series take')
+    if cmd == 'review':
+        expect_head(root, args)
     if cmd in ('review','accept','close'):
         visible_index(root,[str(CARDS),str(CONFIG)])
     if cmd in ('take','review') and needs_scope(card):
@@ -2937,8 +3042,7 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
             raise CardError('до review снимите прежние отметки MT')
         review_contract(root,card,cards.policy.get('base_branch') or base_branch(root))
         changes.update(revision=revision(root, card), accepted_by='—')
-        if (strict_review(root,cards) or strict_review(root,cards,'require_quality')
-                or quality_file(root).exists() or proof_store(root,cid).exists()):
+        if requires_receipt(root, cards, cid):
             changes['checked_run'] = checked_run(root,card)
     elif cmd == "close":
         integrated(root, card, cards.policy.get('base_branch') or base_branch(root))
@@ -3005,9 +3109,12 @@ def cmd_transition(root, args, *, selected=None, snapshot=None, verify_start=Non
     else:
         if verify_start:
             verify_start()
-        if cmd=='review' and 'checked_run' in changes:
-            if checked_run(root,card)!=changes['checked_run'] or revision(root,card)!=changes['revision']:
+        if cmd == 'review':
+            if (('checked_run' in changes and checked_run(root,card)!=changes['checked_run'])
+                    or revision(root,card)!=changes['revision']
+                    or git(root,'branch','--show-current') != meta_of(card).get('branch')):
                 raise CardError('check: вход изменён до записи review')
+            expect_head(root, args)
         if cycle:
             if changes.get('checked_run')!=cycle.run['current']['receipt']:
                 raise CardError('cycle: изменилась квитанция review')
