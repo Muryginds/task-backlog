@@ -30,6 +30,8 @@ tf series take --owner Demo --max-pr 3 --until "$END" --base-tip "$BASE" \
 
 ## Stop and recovery
 
+When a stable scan finds multiple conflicting assignments or stale automatic branches, `series status` fails and lists each branch, task ID and check in a consistent order. Compare `resume` and `handoff ID` with the branch and its published head. A repeated local and remote finding appears once. If a scan cannot finish or the refs change, do not combine findings from different snapshots. Verify the worktrees and origin, then repeat `series status`. Neither error text nor `series report` is a snapshot for `series take`; the latter rechecks the live state.
+
 On `limit`, `expired`, `blocked`, nonzero exit, interruption or changed base, do not claim. Check Git, `show`, `pending`, and `series report` on the affected branches. If checkout succeeded but the claim failed, inspect the remaining branch before doing anything else. Resume existing work only after checking owner and revision. Never retry by changing the ID, snapshot, deadline or clone. No local lock protects against external writers.
 
 The `questions` list includes the notes, dependencies and occupied paths of each card awaiting clarification. Separate open questions from background notes and send one list with candidate IDs. For each `blocked` task separate `occupied` paths from `dependencies` that remain open even without these PRs. List outstanding manual checks (`reviews[].manual`) and acceptance decisions separately. A merge alone does not close a task. Wait for explicit owner decisions on each revision before acceptance or merge.

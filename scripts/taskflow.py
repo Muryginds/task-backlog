@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Очередь в Git. Запуск: python3 taskflow.py [--root DIR] --help. См. USAGE.md."""
 import argparse
+from copy import copy
 import hmac
 import selectors
 import signal
@@ -1873,8 +1874,14 @@ def series_report(cards):
 def series_refs(root, base, tip, own):
     # Compare live heads to the remote-tracking snapshot; do not fetch or push.
     raw = checked(root, 'ls-remote', '--heads', 'origin')
-    live = {ref.removeprefix('refs/heads/'): oid for oid, ref in
-            (line.split('\t') for line in raw.splitlines())}
+    live = {}
+    for line in raw.split('\n'):
+        oid, sep, ref = line.partition('\t')
+        name = ref.removeprefix('refs/heads/')
+        if (not sep or name == ref or not name or name in live or len(oid) != len(tip)
+                or not re.fullmatch('[0-9a-f]+', oid) or '\t' in name):
+            raise CardError('series: не проверено — неполный или неоднозначный список origin')
+        live[name] = oid
     refs = checked(root, 'for-each-ref', '--format=%(refname)%09%(objectname)',
                    'refs/heads', 'refs/remotes', 'refs/replace')
     local, tracked = {}, {}
@@ -1888,7 +1895,7 @@ def series_refs(root, base, tip, own):
         else:
             raise CardError(f'series: проверьте дополнительную ссылку {ref}')
     if live.get(base) != tip or local.get(base) != tip or live != tracked:
-        raise CardError('series: база или ветки origin изменились; сверьте все ссылки')
+        raise CardError('series: база или ветки origin изменились; сверьте все ссылки (не проверено)')
     if own and (local.pop(own, None) != tip or own in live):
         raise CardError('series: изменилась новая ветка')
     if 'taskflow-reservations' in local or 'taskflow-reservations' in live:
@@ -1925,10 +1932,11 @@ def series_preflight(root, common, cards, base, tip, own):
 def series_reviews(root, cards, args, base, local, live):
     tip = args.base_tip
     pending, heads, urls = {}, {}, set()
+    issues = set()
     automatic = {f'feat/{cid}-work': cid for cid in cards}
     for name in sorted((set(local) | set(live)) - {base}):
         refs = {refs[name] for refs in (local, live) if name in refs}
-        matched = False
+        seen = set()
         for oid in sorted(refs):
             changed = checked(root, 'diff', '--name-only', '--no-renames', '-z', tip, oid, '--', str(CARDS))
             for path in changed.split('\0'):
@@ -1943,29 +1951,43 @@ def series_reviews(root, cards, args, base, local, live):
                 if status_of(card) not in ACTIVE:
                     continue
                 cid, meta = p.stem, meta_of(card)
+                seen.add(cid)
                 if (cid not in cards or status_of(cards[cid]) not in FREE or
                         status_of(card) != 'на проверке' or meta.get('owner') != args.owner or
                         name != f'feat/{cid}-work' or meta.get('branch') != name or
                         local.get(name) != oid or live.get(name) != oid or len(refs) != 1):
-                    raise CardError(f'series: {name} / {cid}: сверьте назначение, публикацию и resume')
+                    issues.add((name, cid, 'сверьте назначение, публикацию и resume'))
+                    continue
                 view = Backlog()
                 view.update(cards)
                 view.policy = cards.policy
                 view[cid] = card
                 errors = validate_all(view)
                 if errors:
-                    raise CardError('; '.join(errors))
+                    issues.add((name, cid, '; '.join(errors) + '; проверьте show и resume'))
+                    continue
                 if (meta.get('format') != '1' or not files_of(card) or not valid_url(meta.get('pr', ''))
                         or meta['pr'] in urls or filled(meta.get('autonomy')) or
                         meta.get('revision') != revision(root, card, oid)):
-                    raise CardError(f'series: {cid}: проверьте PR, формат, цикл и revision')
-                agreed_diff(root, card, oid, tip, base, board_cards=view)
+                    issues.add((name, cid, 'проверьте PR, формат, цикл и revision'))
+                    continue
+                try:
+                    agreed_diff(root, card, oid, tip, base, board_cards=view)
+                except ScopeMismatch as exc:
+                    issues.add((name, cid, f'{exc}; сверьте diff и files'))
+                    continue
                 pending[cid], heads[cid] = card, oid
                 urls.add(meta['pr'])
-                matched = True
-        if name in automatic and not matched:
-            raise CardError(f'series: {name}: незавершённая или старая ветка, проверьте resume')
+        if name in automatic and automatic[name] not in seen:
+            issues.add((name, automatic[name], 'незавершённая или старая ветка, проверьте resume'))
+    if issues:
+        raise SeriesBlockers('\n'.join(f'series: {name} / {cid}: {why}'
+                                       for name, cid, why in sorted(issues)))
     return pending, heads
+
+
+class SeriesBlockers(CardError):
+    """Only complete scans may report multiple branch diagnostics."""
 
 
 def series_decision(eligible, used, maximum, until, now):
@@ -1989,8 +2011,20 @@ def series_state(root, common, args, own=None):
         raise CardError('series: проверьте --owner и --max-pr (1..100)')
     series_preflight(root, common, cards, base, tip, own)
     local, live = series_refs(root, base, tip, own)
-    pending, heads = series_reviews(root, cards, args, base, local, live)
+    original = cards
+
+    def verify_scan():
+        if series_refs(root, base, tip, own) != (local, live):
+            raise CardError('series: не проверено — локальные ссылки или origin изменились во время сверки')
+        series_preflight(root, common, original, base, tip, own)
+
+    try:
+        pending, heads = series_reviews(root, cards, args, base, local, live)
+    except SeriesBlockers:
+        verify_scan()
+        raise
     availability(root, cards)
+    cards = copy(cards)
     cards.update(pending)
     for cid, card in cards.items():
         if status_of(card) in FREE and meta_of(card).get('format') != '1':
@@ -1999,10 +2033,9 @@ def series_state(root, common, args, own=None):
     for review in state['reviews']:
         review['head'] = heads[review['id']]
     state.update(owner=owner, base=base, base_tip=tip, maximum=args.max_pr, until=args.until)
+    verify_scan()
     state['decision'], state['target'] = series_decision(state['eligible'], len(heads),
                                                          args.max_pr, args.until, time.time())
-    if own and series_refs(root, base, tip, own) != (local, live):
-        raise CardError('series: локальные ссылки или origin изменились во время сверки')
     state['snapshot'] = digest(json.dumps([state, local, live], sort_keys=True).encode())
     return state
 
@@ -2296,14 +2329,18 @@ def git_blob(root,commit,path):
     return process.stdout
 
 
+class ScopeMismatch(CardError):
+    """A known scope violation, not a failure to read Git data."""
+
+
 def scope_paths(paths, declared):
     if not paths:
-        raise CardError('quality: пустой diff результата')
+        raise ScopeMismatch('quality: пустой diff результата')
     for name in sorted(paths):
         if (invalid_path(name) or name!=norm_path(name) or name.startswith(str(CARDS)+'/')
                 or name in (str(CONFIG),str(README)) or not any(
                     name==p or name.startswith(p+'/') for p in declared)):
-            raise CardError(f'quality: вне согласованных files: {name!r}')
+            raise ScopeMismatch(f'quality: вне согласованных files: {name!r}')
     return sorted(paths)
 
 
@@ -2321,14 +2358,14 @@ def agreed_diff(root,card,tip,base,branch, *, board_cards=None):
     name = rel(card['path'],root)
     prior = read_card(card['path'],git_blob(root,base,name))
     if 'error' in prior or status_of(prior) not in ('готова','свободна'):
-        raise CardError('quality: нужна согласованная карточка в базе')
+        raise ScopeMismatch('quality: нужна согласованная карточка в базе')
     fixed = ('id','format','type','priority','depends_on','files','deleted','title')
     if (any(meta_of(prior).get(k)!=meta_of(card).get(k) for k in fixed)
             or any(card_secs(prior,k)!=card_secs(card,k) for k in ('Цель','Границы'))
             or any([line for _,line in checklist(card_secs(prior,k))]!=
                    [line for _,line in checklist(card_secs(card,k))]
                    for k in ('Критерии приёмки','Самопроверки','Проверки оператором'))):
-        raise CardError('quality: условия не совпадают с постановкой в базе')
+        raise ScopeMismatch('quality: условия не совпадают с постановкой в базе')
     raw = subprocess.run(['git','--no-replace-objects','diff','--name-only','-z','--no-renames',
                           '--no-ext-diff','--no-textconv','--ignore-submodules=none',base,tip,'--'],
                          cwd=root,capture_output=True,timeout=30)
@@ -2339,7 +2376,7 @@ def agreed_diff(root,card,tip,base,branch, *, board_cards=None):
         for p in (name,str(README)):
             if p==name or p in paths:
                 if not checked(root,'ls-tree',ref,'--',p).startswith('100644 blob '):
-                    raise CardError('quality: изменён режим служебного файла '+p)
+                    raise ScopeMismatch('quality: изменён режим служебного файла '+p)
     if str(README) in paths:
         source = git_blob(root,base,README)
         original = source.decode('utf-8-sig').replace('\r\n', '\n')
@@ -2349,7 +2386,7 @@ def agreed_diff(root,card,tip,base,branch, *, board_cards=None):
         board = render_board(load_cards(root) if board_cards is None else board_cards)
         expected = encode_like(head + BOARD_START + '\n' + board + BOARD_END + tail, source)
         if git_blob(root,tip,README) != expected:
-            raise CardError('quality: изменена доска, сверьте board и заголовок')
+            raise ScopeMismatch('quality: изменена доска, сверьте board и заголовок')
         paths.remove(str(README))
     return scope_paths(paths,[norm_path(p) for p in files_of(prior)])
 
