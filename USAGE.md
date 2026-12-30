@@ -61,7 +61,7 @@ tf new --title 'Document report export' --type docs --depends T-01 --files 'docs
 tf show T-01
 ```
 
-The IDs here and below assume an initially empty backlog with the prefix `T`. A draft appears on the board without blocking other tasks. `new --strict` also saves the draft but exits with code 1 to signal that it needs more detail. If you have a question for the owner, add it under `Заметки` (Notes) and run `tf clarify T-01`.
+The IDs here and below assume an initially empty backlog with the prefix `T`. A draft appears on the board without blocking other tasks. `new --title Report --strict` also saves the draft but exits with code 1 to signal that it needs more detail. If you have a question for the owner, add it under `Заметки` (Notes) and run `tf clarify T-01`.
 
 Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `closed` date. Every other status, including accepted and cancelled, belongs in `cards/planned/<ID>.md`. `new`, `close` and `reopen` handle placement. Keep `_TEMPLATE.md` in `cards/`. For legacy flat queues, run `organize --dry-run` first. With permission, run `organize` on a clean base without concurrent changes. After any move, update direct links and custom tools, stage both sides of each move, and verify `validate --index` and the board. Do not copy cards or infer dates from commits.
 
@@ -101,17 +101,27 @@ To reject a changed commit, pass the full HEAD printed by the preview to `tf rev
 ### Correcting command arguments
 
 - `tf pending` and `tf resume` take no ID. Use `tf handoff ID` for the next step or `tf show ID` for the card.
-- `new --files 'a.py,b.py'` lists two paths. Shell quotes keep the argument together; a comma still separates paths, even inside quotes. A literal comma in a path cannot be represented.
+- `new --title Report --files 'a.py,b.py'` lists two paths. Shell quotes keep the argument together; a comma still separates paths, even inside quotes. A literal comma in a path cannot be represented.
 - For `accept`, compare `git branch --show-current` with `tf handoff ID`. Use the task worktree. Check `tf pending` and list only explicitly confirmed, outstanding MTs once each. Example: `tf accept T-01 MT1 --by 'QA-1'`. Replace the example with the actual operator. Use one printable line with a letter or digit, no comma or em dash. The CLI adds the date. Omit MT numbers when none are required.
 - For `validate --base`, first set `BASE_REF` to the agreed reference. Run `git rev-parse --verify --end-of-options "${BASE_REF}^{commit}"`. If successful, verify the full output against the intended base and assign it to `SHA`. Run `git merge-base --is-ancestor "$SHA" HEAD`. Only after exit 0 and with clean cards and configuration, run `tf validate --base "$SHA"`. Neither a branch name nor an abbreviated hash is a substitute.
 
 ## 4. Do the work and hand it off
 
-**Stop at PRs, not merges:** With `review_series = true`, use only `series take` even for one task: `take`, `take-next` and starting `cycle` are disabled. opt into a [review series](references/series.md) by agreement for one contributor. After verifying each PR, the agent starts the next independent task from the same base. `tf series report` works offline even when the mode is disabled. If no task is available, the agent groups the questions and lists dependencies that would remain after PR closure.
+Choose one route from the current base configuration. Never switch routes after a refusal.
+
+- **Stop:** If the copy is stale, the mode is unknown or both flags are true, verify the base before claiming.
+- **Series:** With `review_series = true`, even for one task, run `series status`. Only on `decision=take` use `series take` with the verified target, snapshot and PR heads; otherwise stop. No manual selection or batch start.
+- **Shared claim:** With `parallel_tasks = true`, get permission to write the claim and append `--owner NAME --publish` to either ordinary selection command. No local batches.
+- **Local:** With both flags `false`, use `take-next --expect ID` on a clean current base or `take ID` on a separate branch for an agreed manual choice. Only for an approved batch with time and task limits use `cycle start` instead.
+- **Separate approval for each action:** `push`, `accept`, `close`, `unreserve`, `merge`. None implies another.
+
+**Stop at PRs, not merges:** Opt into a [review series](references/series.md) by agreement for one contributor. After verifying each PR, the agent repeats the status check before starting the next independent task from the same base. `tf series report` works offline even when the mode is disabled. If no task is available, the agent groups the questions and lists dependencies that would remain after PR closure.
 
 For an approved local batch **through closure** with both a task limit and a time limit, use a [resumable cycle](references/cycle.md) instead of separate commands to claim, check, and hand off tasks. Run `tf cycle resume --help` first. Use `start` only once to begin the batch. After closing a task or recovering from an interruption, run `tf cycle status batch` with the original key. If `decision=resume`, verify permissions, the goal, and the base branch, then follow `resume_argv` rather than running `start` again. The cycle doesn’t run in the background, sign off on checks, or publish the result.
 
 If `workflow.require_quality` is enabled or your Git directory contains a personal `taskflow-quality.toml`, follow the [A3 instructions](references/quality.md). This mode includes A2, a check of the diff against the agreed task definition, mandatory regression tests with control failures, a separate test grid for algorithms, and independent sign-off for P1 and critical tasks.
+
+**Manual example: ordinary local mode only.** For shared claims see §6.
 
 ```sh
 tf resume
@@ -135,7 +145,7 @@ Replace the example URL with the actual PR link. Don’t edit the card manually 
 
 To hand off the task to someone else, commit the up-to-date card and board. Share the branch name and the output of `git rev-parse HEAD`, and say whether others can access that commit. In the correct working tree and branch, the next person starts with `git status -sb`, `tf resume`, `tf handoff T-01`, and `tf history T-01`. `resume` shows active work in the current working tree; it doesn’t gather cards from all branches. To reassign the task, get approval for `release` followed by another `take`. Don’t edit `owner` manually.
 
-### Start one task automatically
+### Start one task automatically (outside a series or batch)
 
 In a trusted repository, start on the up-to-date base branch with a clean working tree. Instead of running `git switch` and `take` manually, use:
 
