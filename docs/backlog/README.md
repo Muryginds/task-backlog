@@ -49,7 +49,7 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 | ID | Задача | PR | Владелец |
 |---|---|---|---|
-| TB-04 | Показывать все независимые причины остановки серии PR | [#8](https://github.com/Muryginds/task-backlog/pull/8) | Hermes |
+| — | — | — | — |
 
 ## Уточняется
 
@@ -61,7 +61,7 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 | ID | Задача | Ждёт |
 |---|---|---|
-| TB-06 | Сравнить сводку brief с реальными маршрутами двух режимов | TB-04 (на проверке), TB-05 (готова), TB-04: занят scripts/taskflow.py, TB-04: занят scripts/test_series.py |
+| TB-06 | Сравнить сводку brief с реальными маршрутами двух режимов | TB-04 (принята), TB-05 (готова), TB-04: занят scripts/taskflow.py, TB-04: занят scripts/test_series.py |
 | TB-07 | Проверять результат каждого шага и не маскировать отказ последней командой | TB-05 (готова) |
 | TB-09 | Показывать карточку без подсказок только по явному запросу | TB-04: занят scripts/taskflow.py |
 | TB-10 | Выбирать язык новых шаблонов без перезаписи существующей очереди | TB-05 (готова), TB-04: занят scripts/taskflow.py |
@@ -88,5 +88,5 @@ Only `закрыта` goes to `cards/completed/YYYY-MM/<ID>.md`, using the `clos
 
 ## Принята
 
-—
+- TB-04 · Показывать все независимые причины остановки серии PR
 <!-- taskflow:board-end -->
