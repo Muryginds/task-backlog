@@ -249,6 +249,71 @@ class Fixes(unittest.TestCase):
         (self.r/('report.txt' if changed else 'other')).write_text('v2')
         self.commit()
         return self.git('rev-parse','HEAD')
+    def test_base_rejects_change_after_review(self):
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                if accepted:
+                    self.git('reset','-q','--hard','HEAD^')
+                    self.cli('accept',A,'MT1','--by','QA')
+                else:
+                    self.review()
+                self.commit()
+                before = self.git('rev-parse','main')
+                self.cli('validate','--base',before)
+                (self.r/'report.txt').write_text('changed after review')
+                self.commit()
+                self.assertIn('reopen',self.cli('validate','--base',before,ok=False))
+                self.assertIn('reopen',self.cli('validate',A,'--base',before,ok=False))
+
+    def test_base_does_not_blame_unrelated_pr_for_old_drift(self):
+        self.review()
+        self.cli('accept',A,'MT1','--by','QA')
+        self.commit()
+        self.git('switch','-q','main')
+        self.git('merge','--ff-only','feat/T-01-demo')
+        clean = self.git('rev-parse','HEAD')
+        (self.r/'report.txt').write_text('hotfix')
+        self.commit()
+        drifted = self.git('rev-parse','HEAD')
+        self.assertIn('reopen',self.cli('validate','--base',clean,ok=False))
+        (self.r/'unrelated').write_text('v1')
+        self.commit()
+        self.cli('validate','--base',drifted)
+        (self.r/'report.txt').write_text('another change')
+        self.commit()
+        self.assertIn('reopen',self.cli('validate','--base',drifted,ok=False))
+
+    def test_title_keeps_its_quotes(self):
+        self.cli('init')
+        for i, title in enumerate(('Кнопка "Сохранить"', '"Про" и "Лайт"', "Режим 'тест'", '"Целиком"')):
+            with self.subTest(title=title):
+                args = ('new','--title',title,'--files',f'f{i}','--key',f'title:{i}')
+                self.cli(*args)
+                self.assertIn('уже существует',self.cli(*args))
+        self.assertEqual([tf.meta_of(c)['title'] for c in tf.load_cards(self.r).values()],
+                         ['Кнопка "Сохранить"', '"Про" и "Лайт"', "Режим 'тест'", 'Целиком'])
+        self.cli('board')
+        self.assertIn('Кнопка "Сохранить"\n',(self.r/tf.README).read_text())
+
+    def test_title_quotes_do_not_invalidate_older_seals(self):
+        make(self.r,A,title='Кнопка "Сохранить"')
+        card = tf.read_card(self.p)
+        older = dict(card,meta=dict(card['meta'],title='Кнопка "Сохранить'))
+        self.assertEqual(tf.seal(card),tf.seal(older))
+        self.assertNotEqual(tf.seal(card),tf.seal(dict(card,meta=dict(card['meta'],title='Другая'))))
+
+    def test_shared_dependency_is_checked_once(self):
+        self.late_close(False)
+        self.git('merge','--no-edit','close/T-01')
+        for cid in ('T-03','T-04'):
+            make(self.r,cid,files=cid,deps=A)
+        self.commit()
+        with patch.object(tf,'closure_error',wraps=tf.closure_error) as check:
+            code, out = run(self.r,'next')
+        self.assertEqual((code,check.call_count),(0,1))
+        for cid in (B,'T-03','T-04'):
+            self.assertIn(cid,out.split('ВЗЯТО:')[0])
+
     def test_r1_hook(self):
         before = self.late_close()
         result = sp.run(['git','merge','--no-edit','close/T-01'],cwd=self.r,
