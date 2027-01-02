@@ -359,6 +359,13 @@ def str_list(value):
     return [v.strip().strip("'\"") for v in s.split(",") if v.strip()]
 
 
+def unquote(value):
+    """Снять одну пару внешних кавычек; кавычки внутри или только с одного края — часть текста."""
+    if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"" and value[0] not in value[1:-1]:
+        return value[1:-1]
+    return value
+
+
 def parse_frontmatter(text):
     """Вернуть (meta, body). meta — dict из плоских `key: value`; список — `[a, b]`. Иначе CardError."""
     lines = text.splitlines()
@@ -379,6 +386,8 @@ def parse_frontmatter(text):
             raise CardError("frontmatter: ключ `%s` повторяется" % key)
         if key == 'files':
             meta[key] = parse_paths(raw)
+        elif key == 'title' and not raw.startswith('['):
+            meta[key] = unquote(raw)
         else:
             meta[key] = str_list(raw) if raw.startswith("[") else raw.strip("'\"")
     raise CardError("frontmatter не закрыт `---`")
@@ -502,6 +511,7 @@ class Backlog(dict):
         super().__init__()
         self.errors = []
         self.obstacles = {}
+        self.dep_issues = {}  # one command only: ID зависимости → причины отказа
         self.policy = {}
 
 
@@ -1217,6 +1227,22 @@ def closure_error(root, card, ref, base=None):
     return None
 
 
+def review_drift(root, card, head, base):
+    """Catch a reviewed result changed by this candidate, before it is merged."""
+    expected = meta_of(card).get('revision')
+    if status_of(card) not in ('на проверке', 'принята') or not filled(expected):
+        return None
+    current = revision(root, card, head)
+    if current == expected:
+        return None
+    # Do not blame an unrelated PR for drift that is already in its base.
+    name = rel(card['path'], root)
+    if (git(root, 'rev-parse', '--verify', '-q', base + ':' + name) == git(root, 'rev-parse', '--verify', head + ':' + name)
+            and revision(root, card, base) == current):
+        return None
+    return f'{cid_of(card)}: revision не совпадает — результат изменён после review; выполните reopen'
+
+
 def cmd_validate(root, ids, *, base=None, snapshot=False, loaded=None):
     cards = load_cards(root) if loaded is None else loaded
     errs = validate_all(cards)
@@ -1230,7 +1256,12 @@ def cmd_validate(root, ids, *, base=None, snapshot=False, loaded=None):
             raise CardError('проверка --base требует чистую очередь из HEAD')
     if head and not errs:
         for cid,card in cards.items():
-            if (ids and cid not in ids) or status_of(card) != 'закрыта':
+            if ids and cid not in ids:
+                continue
+            drift = review_drift(root,card,head,base) if base else None
+            if drift:
+                errs.append(drift)
+            if status_of(card) != 'закрыта':
                 continue
             if not base and git(root,'rev-parse','--verify',head+':'+rel(card['path'],root)) != git(root,'hash-object','--',rel(card['path'],root)):
                 continue  # Uncommitted edits are checked by validate --index.
@@ -2245,6 +2276,9 @@ def base_branch(root):
 def seal(card):
     # Bind the actual contract, evidence, code fingerprint and operator decisions.
     fields = {k: v for k, v in meta_of(card).items() if k not in ('seal', 'closed', 'closed_at', 'status')}
+    if isinstance(fields.get('title'), str):
+        # Seals issued before titles kept their edge quotes must stay valid.
+        fields['title'] = fields['title'].strip("'\"")
     return digest(json.dumps([fields, card['body']], sort_keys=True).encode())
 
 
@@ -3582,35 +3616,41 @@ def missing_in_base(root,cards,card):
                     status_of(original) not in FREE or files_of(original)!=files_of(card)):
                 result.append(f'условия задачи отличаются от базы {base_ref}')
     for dep in deps_of(card):
-        required = cards.get(dep)
-        if not required or status_of(required) != 'закрыта' or git(root,'rev-parse','--git-dir') is None:
-            continue
-        ref = 'refs/heads/' + (cards.policy.get('base_branch') or base_branch(root))
-        path = rel(required['path'],root)
-        blob = git(root,'rev-parse','--verify',ref+':'+path)
-        projected = False
-        if not blob and git(root,'rev-parse','--verify','-q',ref):
-            previous = previous_card(root,ref,required)
-            if previous in closure_paths(required):
-                blob = git(root,'rev-parse','--verify',ref+':'+previous)
-                if previous == str(CARDS / required['path'].name) and 'link_source' in required:
-                    # Confirm the closed blob here, not the earlier acceptance with the same seal.
-                    old = subprocess.run(['git','cat-file','blob',ref+':'+previous],
-                                         cwd=root,capture_output=True)
-                    if not old.returncode and valid_seal(required):
-                        locations = {c['path'].name: c['path'].relative_to(root) for c in cards.values()}
-                        try:
-                            projected = (rebase_links(old.stdout,Path(path),locations,link_files(root,ref))
-                                         == required['raw'] == required['path'].read_bytes())
-                        except CardError:
-                            projected = False
-        if not blob or (not projected and git(root,'hash-object','--',path)!=blob):
-            result.append(f'закрытие {dep} ещё не подтверждено в {ref}')
-        else:
-            error = closure_error(root,required,ref)
-            if error:
-                result.append(error)
+        # Many tasks may share a prerequisite; its history walk is the same for all.
+        if dep not in cards.dep_issues:
+            cards.dep_issues[dep] = dependency_issue(root,cards,dep)
+        if cards.dep_issues[dep]:
+            result.append(cards.dep_issues[dep])
     return result
+
+
+def dependency_issue(root,cards,dep):
+    """Почему закрытие зависимости ещё не подтверждено в локальной базе, или None."""
+    required = cards.get(dep)
+    if not required or status_of(required) != 'закрыта' or git(root,'rev-parse','--git-dir') is None:
+        return None
+    ref = 'refs/heads/' + (cards.policy.get('base_branch') or base_branch(root))
+    path = rel(required['path'],root)
+    blob = git(root,'rev-parse','--verify',ref+':'+path)
+    projected = False
+    if not blob and git(root,'rev-parse','--verify','-q',ref):
+        previous = previous_card(root,ref,required)
+        if previous in closure_paths(required):
+            blob = git(root,'rev-parse','--verify',ref+':'+previous)
+            if previous == str(CARDS / required['path'].name) and 'link_source' in required:
+                # Confirm the closed blob here, not the earlier acceptance with the same seal.
+                old = subprocess.run(['git','cat-file','blob',ref+':'+previous],
+                                     cwd=root,capture_output=True)
+                if not old.returncode and valid_seal(required):
+                    locations = {c['path'].name: c['path'].relative_to(root) for c in cards.values()}
+                    try:
+                        projected = (rebase_links(old.stdout,Path(path),locations,link_files(root,ref))
+                                     == required['raw'] == required['path'].read_bytes())
+                    except CardError:
+                        projected = False
+    if not blob or (not projected and git(root,'hash-object','--',path)!=blob):
+        return f'закрытие {dep} ещё не подтверждено в {ref}'
+    return closure_error(root,required,ref)
 
 
 def availability(root,cards):
@@ -3810,7 +3850,7 @@ def cmd_new(root, args):
             meta = meta_of(old)
             if meta.get('result_key') != args.key:
                 continue
-            if (old_id.split('-')[0]!=prefix or meta['title']!=title or meta['type']!=args.type
+            if (old_id.split('-')[0]!=prefix or meta['title']!=unquote(title) or meta['type']!=args.type
                     or meta['priority']!=args.priority or deps_of(old)!=deps or files_of(old)!=files):
                 raise CardError(f'конфликт --key: сверьте {old_id}, новая карточка не создана')
             print(f'taskflow: уже существует {old_id} ({status_of(old)})')
